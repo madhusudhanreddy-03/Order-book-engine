@@ -8,6 +8,7 @@ using namespace std;
 // input/output part is same as main.cpp, only the matching and cancel logic is written separately.
 
 const long long ticks_per_rupee=100;
+const long long max_ticks=1000000;
 
 enum class Side{
     Buy,
@@ -106,6 +107,8 @@ bool parse_price(const string &price_str,long long &price){
         }
         price*=100;
     }
+    if(price>max_ticks)
+    return false;
     return true;
 }
 bool validate_order(const string &side_str,int quantity){
