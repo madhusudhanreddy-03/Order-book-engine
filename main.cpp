@@ -23,6 +23,7 @@ Output:
 */
 
 const long long ticks_per_rupee=100;
+const long long max_ticks=1000000;
 long long cancel_ok=0;
 
 enum class Side{ 
@@ -39,8 +40,14 @@ struct Order{
 // As the first priority is given to buyers whose bid is more we are adding a comparator to the bids map as by default it stores in asc order of keys here (prices) ...
 // Every price level in the book must contain at least one order.
 // Whenever the last order at a price level is removed, we erase that row.
-map<long long,list<Order>,greater<long long>>bids;
-map<long long,list<Order>>asks;
+
+vector<list<Order>>bids(max_ticks+1);
+vector<list<Order>>asks(max_ticks+1);
+long long best_bid=0;
+long long best_ask=max_ticks+1;
+int count_bid=0;
+int count_ask=0;
+
 // This map stores each order using its ID, making cancellation faster without searching the entire order book
 // Fully traded orders are removed from this map.
 // Any remaining cleanup cases will be handled in week 2.
@@ -140,6 +147,8 @@ bool parse_price(const string &price_str,long long &price){
         }
         price*=100;
     }
+    if(price>max_ticks)
+    return false;
     return true;
 }
 bool validate_order(const string &side_str,int quantity){
@@ -154,23 +163,28 @@ bool validate_order(const string &side_str,int quantity){
 void addOrder(const Order &o){
     if(o.side==Side::Buy){
         bids[o.price].push_back(o);
-        auto &row=bids[o.price];
-        row.push_back(o);
-        mp[o.id]={o.side,o.price,prev(row.end())};
+        count_bid++;
+        if(o.price>best_bid){
+            best_bid=o.price;
+        }
+        mp[o.id]={o.side,o.price,prev(bids[o.price].end())};
     }
     else{
+        count_ask++;
         asks[o.price].push_back(o);
+        if(o.price<best_ask){
+            best_ask=o.price;
+        }
         auto &row=asks[o.price];
-        row.push_back(o);
         mp[o.id]={o.side,o.price,prev(row.end())};
     }
 }
 // Every trade happens at the price of the order already present in the book. For market orders, we use LLONG_MAX (BUY) or 0 (SELL) so they can match at any available price. If some quantity is still left, we add it to the book only for limit orders.
 void processOrder(Order o,bool is_market){
     if(o.side==Side::Buy){
-        while(!asks.empty()){
-            auto price=asks.begin()->first;
-            auto &orders=asks.begin()->second;
+        while(count_ask>0){
+            auto price=best_ask;
+            auto &orders=asks[best_ask];
             if(o.price<price){
                 break;
             }
@@ -183,6 +197,7 @@ void processOrder(Order o,bool is_market){
                     if(!ord.quantity){
                         mp.erase(ord.id);
                         orders.pop_front();
+                        count_ask--;
                     }
                     mp.erase(o.id);
                     break;
@@ -192,10 +207,14 @@ void processOrder(Order o,bool is_market){
                     o.quantity-=ord.quantity;
                     mp.erase(ord.id);
                     orders.pop_front();
+                    count_ask--;
                 }
             }
             if(orders.empty()){
-                asks.erase(asks.begin());
+                while(asks[best_ask].empty() and count_ask>0)
+                best_ask++;
+                if(!count_ask)   
+                best_ask=max_ticks+1;
             }
             if(o.quantity<=0){
                 break;
@@ -203,9 +222,9 @@ void processOrder(Order o,bool is_market){
         }
     }
     else{
-        while(!bids.empty()){
-            auto price=bids.begin()->first;
-            auto &orders=bids.begin()->second;
+        while(count_bid>0){
+            auto price=best_bid;
+            auto &orders=bids[best_bid];
             if(o.price>price){
                 break;
             }
@@ -218,6 +237,7 @@ void processOrder(Order o,bool is_market){
                     if(!ord.quantity){
                         mp.erase(ord.id);
                         orders.pop_front();
+                        count_bid--;
                     }
                     mp.erase(o.id);
                     break;
@@ -227,10 +247,15 @@ void processOrder(Order o,bool is_market){
                     o.quantity-=ord.quantity;
                     mp.erase(ord.id);
                     orders.pop_front();
+                    count_bid--;
                 }
             }
             if(orders.empty()){
-                bids.erase(bids.begin());
+                while(bids[best_bid].empty() and count_bid>0){
+                    best_bid--;
+                }
+                if(count_bid==0)
+                best_bid=0;
             }
             if(o.quantity<=0){
                 break;
@@ -253,27 +278,45 @@ void cancelOrder(int id){
     }
     Loc loc=it->second;
     if(loc.side==Side::Buy){
-        auto row=bids.find(loc.price);
-        if(row==bids.end()){
+        auto &orders=bids[loc.price];
+        if(orders.empty()){
             cout<<"Cancel failed: #"<<id<<" not found\n";
             return;
         }
-        auto &orders=row->second;
         orders.erase(loc.it);
+        count_bid--;
         if(orders.empty()){
-            bids.erase(row);
+            if(best_bid==loc.price){
+                if(count_bid==0){
+                    best_bid=0;
+                }
+                else{
+                    while(bids[best_bid].empty() and count_bid>0){
+                        best_bid--;
+                    }
+                }
+            }
         }
     }
     else{
-        auto row=asks.find(loc.price);
-        if(row==asks.end()){
+        auto &orders=asks[loc.price];
+        if(orders.empty()){
             cout<<"Cancel failed: #"<<id<<" not found\n";
             return;
         }
-        auto &orders=row->second;
         orders.erase(loc.it);
+        count_ask--;
         if(orders.empty()){
-            asks.erase(row);
+            if(best_ask==loc.price){
+                if(count_ask==0){
+                    best_ask=max_ticks+1;
+                }
+                else{
+                    while(asks[best_ask].empty() and count_ask>0){
+                        best_ask++;
+                    }
+                }
+            }
         }
     }
     cancel_ok++;
@@ -281,14 +324,14 @@ void cancelOrder(int id){
 }
 void print_book(){
     cout<<"BIDS:\n";
-    for(auto &[price,orders]:bids){
-        for(auto &o:orders){
+    for(int i=best_bid;i>=1;i--){
+        for(auto &o:bids[i]){
             printOrder(o);
         }
     }
     cout<<"ASKS:\n";
-    for(auto &[price,orders]:asks){
-        for(auto &o:orders){
+    for(int i=best_ask;i<=max_ticks;++i){
+        for(auto &o:asks[i]){
             printOrder(o);
         }
     }
@@ -402,25 +445,29 @@ int main(){
     sort(lat.begin(),lat.end());
     sort(lat_cancel.begin(),lat_cancel.end());
     int sz=lat.size();
-    double p50=lat[(int)(0.50*sz)]/1000.0;
-    double p99=lat[(int)(0.99*sz)]/1000.0;
-    double p999=lat[(int)(0.999*sz)]/1000.0;
-    double mx=lat.back()/1000.0;
-    int sz1=lat.size();
-    double P50=lat_cancel[(int)(0.50*sz1)]/1000.0;
-    double P99=lat_cancel[(int)(0.99*sz1)]/1000.0;
-    double P999=lat_cancel[(int)(0.999*sz1)]/1000.0;
-    double mx1=lat_cancel.back()/1000.0;
-    cerr<<"P50 latency: "<<p50<<" us\n";
-    cerr<<"P99 latency: "<<p99<<" us\n";
-    cerr<<"P99.9 latency: "<<p999<<" us\n";
-    cerr<<"Maximum latency: "<<mx<<" us\n";
-    cerr<<"Cancels: "<<lat_cancel.size()<<'\n';
-    cerr<<"Cancel_ok: "<<cancel_ok<<'\n';
-    cerr<<"P50 latency: "<<P50<<" us\n";
-    cerr<<"P99 latency: "<<P99<<" us\n";
-    cerr<<"P99.9 latency: "<<P999<<" us\n";
-    cerr<<"Maximum latency: "<<mx1<<" us\n";
+    if(sz){
+        double p50=lat[(int)(0.50*sz)]/1000.0;
+        double p99=lat[(int)(0.99*sz)]/1000.0;
+        double p999=lat[(int)(0.999*sz)]/1000.0;
+        double mx=lat.back()/1000.0;
+        cerr<<"P50 latency: "<<p50<<" us\n";
+        cerr<<"P99 latency: "<<p99<<" us\n";
+        cerr<<"P99.9 latency: "<<p999<<" us\n";
+        cerr<<"Maximum latency: "<<mx<<" us\n";
+    }
+    int sz1=lat_cancel.size();
+    if(sz1){
+        double P50=lat_cancel[(int)(0.50*sz1)]/1000.0;
+        double P99=lat_cancel[(int)(0.99*sz1)]/1000.0;
+        double P999=lat_cancel[(int)(0.999*sz1)]/1000.0;
+        double mx1=lat_cancel.back()/1000.0;
+        cerr<<"Cancels: "<<lat_cancel.size()<<'\n';
+        cerr<<"Cancel_ok: "<<cancel_ok<<'\n';
+        cerr<<"P50 latency: "<<P50<<" us\n";
+        cerr<<"P99 latency: "<<P99<<" us\n";
+        cerr<<"P99.9 latency: "<<P999<<" us\n";
+        cerr<<"Maximum latency: "<<mx1<<" us\n";
+    }
     printTrades();
     print_book();
     double secs1=chrono::duration<double>(end1-start1).count();
