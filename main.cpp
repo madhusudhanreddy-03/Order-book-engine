@@ -1,6 +1,5 @@
 #include <bits/stdc++.h>
 #include <cassert>
-#include <list>
 using namespace std;
 
 // we are using integer ticks because if 0.1 and 0.2 are added then it will be 0.30000000000000004 in floating point representation but in integer ticks it will be 30 which is correct.
@@ -39,20 +38,65 @@ struct Order{
 
 // Each side is an array indexed by price in ticks. best_bid/best_ask track the best non-empty level; count_bid/count_ask count resting orders, so an empty side is detected without scanning
 
-vector<list<Order>>bids(max_ticks+1);
-vector<list<Order>>asks(max_ticks+1);
+struct Node{
+    Order o;
+    int prev,next;
+};
+vector<Node>pool;
+int pool_used=0;
+int free_head=-1;
+struct Level{
+    int head=-1,tail=-1;
+};
+vector<Level>bids(max_ticks+1);
+vector<Level>asks(max_ticks+1);
 long long best_bid=0;
 long long best_ask=max_ticks+1;
 int count_bid=0;
 int count_ask=0;
+int alloc_node(const Order& o){
+    int i;
+    if(free_head!=-1){
+        i=free_head;
+        free_head=pool[i].next;
+    }
+    else{
+        assert(pool_used<(int)pool.size());
+        i=pool_used++;
+    }
+    pool[i].o=o;
+    pool[i].prev=-1;
+    pool[i].next=-1;
+    return i;
+}
+void free_node(int i){
+    pool[i].next=free_head;
+    free_head=i;
+}
+void push_back(Level& L,int i){
+    pool[i].prev=L.tail;
+    pool[i].next=-1;
+    if(L.tail!=-1)
+    pool[L.tail].next=i;
+    else
+    L.head=i;
+    L.tail=i;
+}
+void unlink(Level& L,int i){
+    int p=pool[i].prev;
+    int n=pool[i].next;
+    if(p!=-1)
+    pool[p].next=n;
+    else
+    L.head=n;
+    if(n!=-1)
+    pool[n].prev=p;
+    else
+    L.tail=p;
+}
 
-// mp maps order id to {side, price, list iterator} for every resting order. Entries are added in addOrder and erased whenever an order leaves the book
-struct Loc{
-    Side side;
-    long long price;
-    list<Order>::iterator it;
-};
-unordered_map<int,Loc>mp;
+// mp maps order id to its node index in pool for every resting order. Entries are added in addOrder and erased whenever an order leaves the book
+unordered_map<int,int>mp;
 struct Trade{
     int buyOrderId;
     int sellOrderId;
@@ -162,23 +206,22 @@ bool validate_order(const string &side_str,int quantity){
     return true;
 }
 void addOrder(const Order &o){
+    int i=alloc_node(o);
     if(o.side==Side::Buy){
-        bids[o.price].push_back(o);
+        push_back(bids[o.price],i);
         count_bid++;
         if(o.price>best_bid){
             best_bid=o.price;
         }
-        mp[o.id]={o.side,o.price,prev(bids[o.price].end())};
     }
     else{
         count_ask++;
-        asks[o.price].push_back(o);
+        push_back(asks[o.price],i);
         if(o.price<best_ask){
             best_ask=o.price;
         }
-        auto &row=asks[o.price];
-        mp[o.id]={o.side,o.price,prev(row.end())};
     }
+    mp[o.id]=i;
 }
 // Every trade happens at the price of the order already present in the book. For market orders, we use LLONG_MAX (BUY) or 0 (SELL) so they can match at any available price. If some quantity is still left, we add it to the book only for limit orders.
 void processOrder(Order o,bool is_market){
@@ -189,15 +232,17 @@ void processOrder(Order o,bool is_market){
             if(o.price<price){
                 break;
             }
-            while(o.quantity>0 and !orders.empty()){
-                Order &ord=orders.front();
+            while(o.quantity>0 and orders.head!=-1){
+                int h=orders.head;
+                Order &ord=pool[h].o;
                 if(o.quantity<=ord.quantity){
                     Trades.push_back({o.id,ord.id,ord.price,o.quantity});
                     ord.quantity-=o.quantity;
                     o.quantity=0;
                     if(!ord.quantity){
                         mp.erase(ord.id);
-                        orders.pop_front();
+                        unlink(orders,h);
+                        free_node(h);
                         count_ask--;
                     }
                     mp.erase(o.id);
@@ -207,12 +252,13 @@ void processOrder(Order o,bool is_market){
                     Trades.push_back({o.id,ord.id,ord.price,ord.quantity});
                     o.quantity-=ord.quantity;
                     mp.erase(ord.id);
-                    orders.pop_front();
+                    unlink(orders,h);
+                    free_node(h);
                     count_ask--;
                 }
             }
-            if(orders.empty()){
-                while(asks[best_ask].empty() and count_ask>0)
+            if(orders.head==-1){
+                while(asks[best_ask].head==-1 and count_ask>0)
                 best_ask++;
                 if(!count_ask)   
                 best_ask=max_ticks+1;
@@ -229,15 +275,17 @@ void processOrder(Order o,bool is_market){
             if(o.price>price){
                 break;
             }
-            while(o.quantity>0 and !orders.empty()){
-                Order &ord=orders.front();
+            while(o.quantity>0 and orders.head!=-1){
+                int h=orders.head;
+                Order &ord=pool[h].o;
                 if(o.quantity<=ord.quantity){
                     Trades.push_back({ord.id,o.id,ord.price,o.quantity});
                     ord.quantity-=o.quantity;
                     o.quantity=0;
                     if(!ord.quantity){
                         mp.erase(ord.id);
-                        orders.pop_front();
+                        unlink(orders,h);
+                        free_node(h);
                         count_bid--;
                     }
                     mp.erase(o.id);
@@ -247,12 +295,13 @@ void processOrder(Order o,bool is_market){
                     Trades.push_back({ord.id,o.id,ord.price,ord.quantity});
                     o.quantity-=ord.quantity;
                     mp.erase(ord.id);
-                    orders.pop_front();
+                    unlink(orders,h);
+                    free_node(h);
                     count_bid--;
                 }
             }
-            if(orders.empty()){
-                while(bids[best_bid].empty() and count_bid>0){
+            if(orders.head==-1){
+                while(bids[best_bid].head==-1 and count_bid>0){
                     best_bid--;
                 }
                 if(count_bid==0)
@@ -276,21 +325,23 @@ bool cancelOrder(int id){
     if(it==mp.end()){
         return false;
     }
-    Loc loc=it->second;
-    if(loc.side==Side::Buy){
-        auto &orders=bids[loc.price];
-        if(orders.empty()){
+    int i=it->second;
+    Side side=pool[i].o.side;
+    long long price=pool[i].o.price;
+    if(side==Side::Buy){
+        auto &orders=bids[price];
+        if(orders.head==-1){
             return false;
         }
-        orders.erase(loc.it);
+        unlink(orders,i);
         count_bid--;
-        if(orders.empty()){
-            if(best_bid==loc.price){
+        if(orders.head==-1){
+            if(best_bid==price){
                 if(count_bid==0){
                     best_bid=0;
                 }
                 else{
-                    while(count_bid>0 and bids[best_bid].empty()){
+                    while(count_bid>0 and bids[best_bid].head==-1){
                         best_bid--;
                     }
                 }
@@ -298,19 +349,19 @@ bool cancelOrder(int id){
         }
     }
     else{
-        auto &orders=asks[loc.price];
-        if(orders.empty()){
+        auto &orders=asks[price];
+        if(orders.head==-1){
             return false;
         }
-        orders.erase(loc.it);
+        unlink(orders,i);
         count_ask--;
-        if(orders.empty()){
-            if(best_ask==loc.price){
+        if(orders.head==-1){
+            if(best_ask==price){
                 if(count_ask==0){
                     best_ask=max_ticks+1;
                 }
                 else{
-                    while(count_ask>0 and asks[best_ask].empty()){
+                    while(count_ask>0 and asks[best_ask].head==-1){
                         best_ask++;
                     }
                 }
@@ -319,19 +370,20 @@ bool cancelOrder(int id){
     }
     cancel_ok++;
     mp.erase(it);
+    free_node(i);
     return true;
 }
 void print_book(){
     cout<<"BIDS:\n";
     for(int i=best_bid;i>=1;i--){
-        for(auto &o:bids[i]){
-            printOrder(o);
+        for(int j=bids[i].head;j!=-1;j=pool[j].next){
+            printOrder(pool[j].o);
         }
     }
     cout<<"ASKS:\n";
     for(int i=best_ask;i<=max_ticks;++i){
-        for(auto &o:asks[i]){
-            printOrder(o);
+        for(int j=asks[i].head;j!=-1;j=pool[j].next){
+            printOrder(pool[j].o);
         }
     }
 }
@@ -420,6 +472,12 @@ int main(){
     Trades.reserve(commands.size());
     mp.reserve(commands.size());
     msgs.reserve(commands.size());
+    int order_cnt=0;
+    for(auto &c:commands){
+        if(c.type==0)
+        order_cnt++;
+    }
+    pool.resize(order_cnt);
     auto start2=chrono::steady_clock::now();
     for(auto &c:commands){
         if(c.type==0){
