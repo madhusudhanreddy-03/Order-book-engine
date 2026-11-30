@@ -1,4 +1,4 @@
-$OutputEncoding = [System.Text.Encoding]::ASCII
+[Console]::InputEncoding = New-Object System.Text.UTF8Encoding $false
 
 # stress.ps1: compare ob.exe and brute.exe on random inputs from gen.exe
 g++ -std=c++17 -O2 -Wall main.cpp -o ob;    if (-not $?) { "main.cpp failed to compile"; exit 1 }

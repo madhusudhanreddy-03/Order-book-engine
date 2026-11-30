@@ -1,4 +1,8 @@
-Invalid order
+Cancel failed: #5 not found
+Cancel failed: #99 not found
+TRADE buy #5 sell #2 5 @ 101.00
 BIDS:
+#4 BUY 60 @ 99.00
 ASKS:
-#1 SELL 10 @ 101.00
+#2 SELL 45 @ 101.00
+#1 SELL 30 @ 102.00

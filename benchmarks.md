@@ -62,3 +62,11 @@
 - big.txt: load 0.321 s; matching 0.319 s (~2.57M orders/sec, ~3.1M ops/sec); order P50/P99/P99.9 0.2/0.6/2.0 us, max 302 us; cancel P50/P99/P99.9 0.2/1.4/55.0 us, max 358 us
 - deep.txt: matching 0.085 s; cancel P50/P99/P99.9 0.5/1.1/4.2 us, max 211 us
 - vs map: ~1.11x faster on big.txt, ~1.14x on deep.txt
+
+## No output inside the timed loop (Nov 30, interleaved with previous build, median of 5)
+- Change: failed-cancel and invalid-line messages recorded as {type, id} during matching, printed after the timer; cancelOrder returns bool. Output byte-identical.
+- Matching: 0.296 -> 0.242 s (~1.22x); ~3.39M orders/sec (~4.1M ops/sec)
+- Load 0.318 -> 0.321 s (unchanged); order P50/P99/P99.9 0.2/0.6/2.0 -> 0.2/0.6/1.9 us; order max 260.6 us both
+- Cancel P50/P99/P99.9: 0.2/1.4/36.4 -> 0.1/1.1/2.0 us (P99.9 ~18x lower); cancel max 307.5 -> 191.9 us
+- Confirms the cancel P99.9 tail was cout buffer flushes inside the timed region.
+- Max values vary widely between runs (new build order max 128-484 us); treat as rough.

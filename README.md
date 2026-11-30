@@ -2,7 +2,7 @@
 
 A single-threaded limit order book and matching engine written in C++17. It supports limit orders, market orders and cancels with price-time priority, and it is checked against an independently written brute-force engine on thousands of random inputs.
 
-On my machine, with synthetic data: **about 2.5 million orders/sec (about 3.1 million operations/sec including cancels), with P99 latency of 0.6 µs** on a 1M-line workload. Cancelling an order from a 10,000-deep price level takes **0.5 µs (P50), about 88x faster** than the linear search it replaced.
+On my machine, with synthetic data: **about 3.4 million orders/sec (about 4.1 million operations/sec including cancels), with P99 latency of 0.6 µs** on a 1M-line workload. Cancelling an order from a 10,000-deep price level takes **0.5 µs (P50), about 88x faster** than the linear search it replaced.
 
 ## Features
 
@@ -96,6 +96,8 @@ Order #5 buys all 50 from #1 and rests with 10. The market sell #6 then sweeps t
 
 **Trades happen at the resting order's price.** The resting order was in the book first and publicly stated its price. The incoming order accepted at least that price, so the price improvement goes to the incoming order.
 
+**No output inside matching.** Messages for invalid lines and failed cancels are recorded as small {type, id} records during matching and printed afterwards, in input order. Writing to `cout` inside the matching loop caused rare long stalls (Finding 5).
+
 **Market orders** get the price `LLONG_MAX` (buy) or `0` (sell), so the normal price check never stops them; any leftover is dropped instead of resting. These values are only compared, never used as array indexes.
 
 ## Testing
@@ -132,11 +134,12 @@ Order #5 buys all 50 from #1 and rests with 10. The market sell #6 then sweeps t
 | Measure | Value |
 |---|---|
 | Load (read and parse) | 0.321 s |
-| Matching | 0.319 s |
-| Throughput | ~2.57M orders/sec (~3.1M ops/sec) |
-| Order P50 / P99 / P99.9 latency | 0.2 / 0.6 / 2.0 µs |
-| Order max latency | 302 µs |
-| Cancel P50 / P99 / P99.9 latency | 0.2 / 1.4 / 55 µs |
+| Matching | 0.242 s |
+| Throughput | ~3.39M orders/sec (~4.1M ops/sec) |
+| Order P50 / P99 / P99.9 latency | 0.2 / 0.6 / 1.9 µs |
+| Order max latency | ~260 µs (varies a lot between runs) |
+| Cancel P50 / P99 / P99.9 latency | 0.1 / 1.1 / 2.0 µs |
+| Cancel max latency | ~190 µs |
 
 **Finding 1: container growth caused millisecond spikes.** At first, the max latency was about 6.4 ms. The cause was the trades vector reallocating and the id hash map rehashing inside the timed loop, so one unlucky order paid for copying everything. Reserving capacity before matching fixed it.
 
@@ -169,6 +172,16 @@ Order #5 buys all 50 from #1 and rests with 10. The market sell #6 then sweeps t
 
 With only about 200 price levels, a map lookup is about 8 steps and mostly stays in the CPU cache, so the map was already cheap. The array removes the tree walk and level allocations entirely; it would matter more with many active price levels.
 
+**Finding 5: printing inside the timed loop caused the cancel tail.** About 160,000 cancels fail on this workload, and each failure used to print a message with `cout` inside the cancel's stopwatch. `cout` buffers text and occasionally writes the whole buffer to the file; the cancel that triggers that write pays tens of microseconds. Recording messages during matching and printing them afterwards removed it. Old and new builds were run alternately, 5 each, with byte-identical output:
+
+| Measure | Printing inside matching | Printing after matching | Change |
+|---|---|---|---|
+| Matching | 0.296 s | 0.242 s | ~1.22x faster |
+| Cancel P50 / P99 | 0.2 / 1.4 µs | 0.1 / 1.1 µs | |
+| Cancel P99.9 | 36.4 µs | 2.0 µs | ~18x lower |
+| Cancel max | 307.5 µs | 191.9 µs | |
+| Order latencies, load time | unchanged | unchanged | only the message path changed |
+
 **Lessons from measurement bugs.** Two bugs affected earlier numbers and are corrected above. (1) Cancel percentiles were indexed with the order count instead of the cancel count, so they read unwritten memory and showed 0 µs. (2) The duplicate-insertion bug in Testing item 6 made one version's P99.9 look like 6.3 µs; with the bug fixed it is 2.3 µs. Both were found by distrusting numbers that looked too good or unexplained, and checking them against the reference engine.
 
 ## Limitations and next steps
@@ -176,8 +189,7 @@ With only about 200 price levels, a map lookup is about 8 steps and mostly stays
 - Single-threaded, synthetic random data, one machine. The numbers show relative improvements, not exchange-grade guarantees.
 - Prices are limited to 0.01-10,000.00, because each side is an array of 1,000,001 levels (~24 MB per side). Moving the best price past empty levels costs one step per empty level, which is cheap here but would hurt with sparse, wide books.
 - Clock resolution is about 100 ns, so sub-microsecond latencies are approximate.
-- Cancel P99.9 on the normal workload is ~50 µs. Likely cause: "Cancel failed" messages are written to `cout` inside the timed region, and occasional buffer flushes land on single cancels. Not yet verified.
 - All trades are kept in memory and printed at the end. A real engine would stream them out.
 - Capacity is reserved from the known input size. A live system would pre-allocate for expected peak load at startup.
 - Known quirks: a token that fails to parse as a number (a non-numeric or too-large quantity, or `CANCEL abc`) stops reading the rest of the input; state is global rather than in a class.
-- Next: move all output out of the timed region; reuse memory for orders instead of allocating per order (memory pool); a bitmap to skip empty price levels quickly; a cycle-counter timer for sub-100 ns resolution; modify and IOC orders; split into a class and headers with CMake.
+- Next: reuse memory for orders instead of allocating per order (memory pool); a bitmap to skip empty price levels quickly; a cycle-counter timer for sub-100 ns resolution; modify and IOC orders; split into a class and headers with CMake.

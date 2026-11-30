@@ -67,6 +67,11 @@ struct Command{
     int cancel_id;   // used when type is 1
 };
 vector<Command>commands;
+struct Msg{
+    int type;   // 1 = cancel failed, 2 = invalid order, 3 = invalid price
+    int id;     // used when type is 1
+};
+vector<Msg>msgs;
 string formatPrice(long long price){
     string value;
     long long whole=price/ticks_per_rupee;
@@ -266,18 +271,16 @@ void processOrder(Order o,bool is_market){
     }
     return;
 }
-void cancelOrder(int id){
+bool cancelOrder(int id){
     auto it=mp.find(id);
     if(it==mp.end()){
-        cout<<"Cancel failed: #"<<id<<" not found\n";
-        return;
+        return false;
     }
     Loc loc=it->second;
     if(loc.side==Side::Buy){
         auto &orders=bids[loc.price];
         if(orders.empty()){
-            cout<<"Cancel failed: #"<<id<<" not found\n";
-            return;
+            return false;
         }
         orders.erase(loc.it);
         count_bid--;
@@ -297,8 +300,7 @@ void cancelOrder(int id){
     else{
         auto &orders=asks[loc.price];
         if(orders.empty()){
-            cout<<"Cancel failed: #"<<id<<" not found\n";
-            return;
+            return false;
         }
         orders.erase(loc.it);
         count_ask--;
@@ -317,6 +319,7 @@ void cancelOrder(int id){
     }
     cancel_ok++;
     mp.erase(it);
+    return true;
 }
 void print_book(){
     cout<<"BIDS:\n";
@@ -416,6 +419,7 @@ int main(){
     lat_cancel.reserve(commands.size());
     Trades.reserve(commands.size());
     mp.reserve(commands.size());
+    msgs.reserve(commands.size());
     auto start2=chrono::steady_clock::now();
     for(auto &c:commands){
         if(c.type==0){
@@ -426,18 +430,32 @@ int main(){
         }
         else if(c.type==1){
             auto t1=chrono::steady_clock::now();
-            cancelOrder(c.cancel_id);
+            if(!cancelOrder(c.cancel_id)){
+                msgs.push_back({1,c.cancel_id});
+            }
             auto t2=chrono::steady_clock::now();
             lat_cancel.push_back(chrono::duration_cast<chrono::nanoseconds>(t2-t1).count());
         }
         else if(c.type==2){
-            cout<<"Invalid order\n";
+            msgs.push_back({2,0});
         }
         else if(c.type==3){
-            cout<<"Invalid price\n";
+            msgs.push_back({3,0});
         }
     }
     auto end2=chrono::steady_clock::now();
+    // messages are printed in input order, after timing and before the trades
+    for(auto &m:msgs){
+        if(m.type==1){
+            cout<<"Cancel failed: #"<<m.id<<" not found\n";
+        }
+        else if(m.type==2){
+            cout<<"Invalid order\n";
+        }
+        else{
+            cout<<"Invalid price\n";
+        }
+    }
     sort(lat.begin(),lat.end());
     sort(lat_cancel.begin(),lat_cancel.end());
     int sz=lat.size();
