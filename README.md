@@ -16,18 +16,38 @@ On my machine, with synthetic data: **about 3.4 million orders/sec (about 4.1 mi
 
 ## Build and run
 
-Requires g++ with C++17. Commands are for Windows PowerShell.
+Requires g++ with C++17, CMake 3.16 or newer, and Python 3 (standard library only). The same steps work on Windows and Linux.
+
+Build all four programs (`ob`, `brute`, `gen`, `gen_deep`) into `build\`. Every target compiles with `-std=c++17 -O2 -Wall` in every configuration (no `-O3`, no `NDEBUG`, so asserts stay on):
+
+```powershell
+cmake -S . -B build -G "MinGW Makefiles"   # on Linux, leave out -G "MinGW Makefiles"
+cmake --build build
+Get-Content tests\orders.txt | .\build\ob.exe
+```
+
+Run the tests:
+
+```powershell
+python run_tests.py         # fixed test files vs expected outputs
+python stress.py            # 1000 random 300-line inputs vs brute-force engine
+python stress.py 200 1000   # optional: [seeds] [lines]
+```
+
+Both scripts exit with 0 if everything passes and 1 otherwise. On Windows, use `py` if `python` is not found.
+
+Without CMake, the engine builds with a single command:
 
 ```powershell
 g++ -std=c++17 -O2 -Wall main.cpp -o ob
 Get-Content tests\orders.txt | .\ob.exe
 ```
 
-Run the tests:
+On Windows, the older PowerShell scripts compile with g++ directly and run the same tests:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\run_tests.ps1   # fixed test files vs expected outputs
-powershell -ExecutionPolicy Bypass -File .\stress.ps1      # 1000 random 300-line inputs vs brute-force engine
+powershell -ExecutionPolicy Bypass -File .\run_tests.ps1
+powershell -ExecutionPolicy Bypass -File .\stress.ps1
 ```
 
 Run the benchmarks:
@@ -102,9 +122,18 @@ Order #5 buys all 50 from #1 and rests with 10. The market sell #6 then sweeps t
 
 ## Testing
 
-1. **Fixed tests.** 10 hand-written inputs in `tests\` (exact fills, partial fills, multi-level sweeps, market orders on an empty book, cancels of resting, filled and unknown orders, invalid and out-of-range input), each with a verified `.expected` output. `run_tests.ps1` compares them automatically.
+After building with CMake (see Build and run), run:
+
+```powershell
+python run_tests.py   # fixed tests
+python stress.py      # random stress test
+```
+
+On Windows, `run_tests.ps1` and `stress.ps1` are an alternative that compiles with g++ directly and runs the same tests.
+
+1. **Fixed tests.** 10 hand-written inputs in `tests\` (exact fills, partial fills, multi-level sweeps, market orders on an empty book, cancels of resting, filled and unknown orders, invalid and out-of-range input), each with a verified `.expected` output. `run_tests.py` compares them automatically.
 2. **Brute-force reference engine (`brute.cpp`).** Same input and output format, but the simplest possible method: one vector of all resting orders, scanned in full for every incoming order and cancel. Time priority comes from the smallest id at the same price, since ids increase with arrival. It shares no matching or cancel code with `main.cpp`; otherwise both would share the same bugs.
-3. **Random stress test.** `gen.cpp` produces seeded random inputs: prices in a narrow range (99.00 to 101.00) so orders cross and tie often, about 10% of orders are market orders, about 18% cancels (half targeting recent orders so they usually succeed), and about 5% invalid lines. `stress.ps1` runs 1000 seeds of 300 lines each through both engines and stops at the first difference, saving the failing input.
+3. **Random stress test.** `gen.cpp` produces seeded random inputs: prices in a narrow range (99.00 to 101.00) so orders cross and tie often, about 10% of orders are market orders, about 18% cancels (half targeting recent orders so they usually succeed), and about 5% invalid lines. `stress.py` runs 1000 seeds of 300 lines each through both engines and stops at the first difference, saving the failing input.
 4. **Checking the stress test can fail.** I planted a bug in the brute-force engine (newest order wins ties instead of oldest) and confirmed the stress test reported a mismatch.
 5. **Asserts** check `parse_price` on valid, malformed, sub-tick and overflowing inputs. Both engines use the same copied parsing code, so the stress test cannot catch parsing bugs.
 6. **A bug the stress test originally missed.** The stress test first used 1-30 line inputs. After the cancel redesign, `addOrder` inserted every resting order twice. I found it when two versions of the engine disagreed on the benchmark input, then used the brute-force engine as the referee on the first 200 lines. The inputs are now 300 lines, so the book gets deep enough to exercise these paths.
