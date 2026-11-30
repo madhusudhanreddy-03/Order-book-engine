@@ -70,3 +70,21 @@
 - Cancel P50/P99/P99.9: 0.2/1.4/36.4 -> 0.1/1.1/2.0 us (P99.9 ~18x lower); cancel max 307.5 -> 191.9 us
 - Confirms the cancel P99.9 tail was cout buffer flushes inside the timed region.
 - Max values vary widely between runs (new build order max 128-484 us); treat as rough.
+
+## Node pool and id array (Nov 30, three builds interleaved in one session, median of 5)
+- Builds: ob_main.exe (std::list per level + unordered_map), ob_pool.exe (node pool only), build\ob.exe (node pool + id array). 5 rounds of (main, pool, ob) on big.txt, then 5 on deep.txt.
+- Output byte-identical across all three on big.txt and deep.txt (fc: "no differences encountered").
+- big.txt, main -> pool -> ob:
+  - Load: 0.343 / 0.341 / 0.336 s (unchanged)
+  - Matching: 0.261 -> 0.212 -> 0.154 s; ~3.15M -> ~3.87M -> ~5.34M orders/sec (~6.5M ops/sec for ob)
+  - Order P50/P99/P99.9: 0.2/0.7/2.1 -> 0.1/0.5/1.7 -> 0.1/0.3/0.6 us
+  - Cancel P50/P99/P99.9: 0.2/1.1/1.5 -> 0.1/1.0/1.4 -> 0.1/0.5/0.7 us; 19,141 of 179,584 cancels succeed
+- deep.txt, main -> pool -> ob:
+  - Matching: 0.115 -> 0.090 -> 0.037 s; ~0.87M -> ~1.11M -> ~2.67M orders/sec
+  - Order P50/P99/P99.9: 0.1/0.3/45.5 -> 0.1/0.2/0.7 -> 0.1/0.1/0.3 us
+  - Cancel P50/P99/P99.9: 0.7/1.3/14.9 -> 0.6/1.2/4.9 -> 0.2/0.5/0.7 us
+  - Short runs, noisy: ob matching ranged 0.033 - 0.056 s
+- Node pool vs list: ~1.23x on big.txt, ~1.28x on deep.txt. Id array vs map: ~1.38x on big.txt, ~2.41x on deep.txt. Both: ~1.70x and ~3.08x.
+- Memory: sizeof(Node) 32 B, sizeof(Level) 8 B. Levels 8,000,008 B per side, 16.0 MB both sides (std::list levels: 24,000,024 B per side). Pool for big.txt: 769,942 valid orders x 32 B = 24,638,144 B. loc: 820,417 x 4 B = 3,281,668 B.
+- Absolute times drift between days: ob_main.exe (same main.cpp as the "no output inside the timed loop" build, 0.242 s then) measured 0.261 s here. Compare same-session ratios only.
+- Max values not recorded (vary widely between runs).
