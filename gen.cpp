@@ -37,7 +37,7 @@ int main(int argc,char* argv[]){
         if(type<18){
             // The ID may belong to an existing order or may belong to a completed order which results in cancellation failed 
             // The ID may also be greater than the number of orders came so far in that case the order will result in cancellation failed
-            // Half the cancels target one of the last 100 orders, which are likely still resting, so the row search actually runs
+            // so the cancel actually removes a resting order
             int id;
             if(rng()%2==0 and order_count>0){
                 int back=rng()%min(order_count,100);

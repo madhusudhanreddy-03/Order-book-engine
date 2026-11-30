@@ -1,5 +1,7 @@
 *.exe
-obCLAUDE.md
+ob
+CLAUDE.md
+fail_input.txt
 CLAUDE.md
 .vscode/
 run

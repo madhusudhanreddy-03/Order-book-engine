@@ -102,9 +102,9 @@ Order #5 buys all 50 from #1 and rests with 10. The market sell #6 then sweeps t
 
 1. **Fixed tests.** 10 hand-written inputs in `tests\` (exact fills, partial fills, multi-level sweeps, market orders on an empty book, cancels of resting, filled and unknown orders, invalid and out-of-range input), each with a verified `.expected` output. `run_tests.ps1` compares them automatically.
 2. **Brute-force reference engine (`brute.cpp`).** Same input and output format, but the simplest possible method: one vector of all resting orders, scanned in full for every incoming order and cancel. Time priority comes from the smallest id at the same price, since ids increase with arrival. It shares no matching or cancel code with `main.cpp`; otherwise both would share the same bugs.
-3. **Random stress test.** `gen.cpp` produces seeded random inputs: prices in a narrow range (99.00 to 101.00) so orders cross and tie often, about 10% market orders, about 18% cancels (half targeting recent orders so they usually succeed), and about 5% invalid lines. `stress.ps1` runs 1000 seeds of 300 lines each through both engines and stops at the first difference, saving the failing input.
+3. **Random stress test.** `gen.cpp` produces seeded random inputs: prices in a narrow range (99.00 to 101.00) so orders cross and tie often, about 10% of orders are market orders, about 18% cancels (half targeting recent orders so they usually succeed), and about 5% invalid lines. `stress.ps1` runs 1000 seeds of 300 lines each through both engines and stops at the first difference, saving the failing input.
 4. **Checking the stress test can fail.** I planted a bug in the brute-force engine (newest order wins ties instead of oldest) and confirmed the stress test reported a mismatch.
-5. **Asserts** check `parse_price` on valid, malformed, sub-tick and overflowing inputs. Parsing is shared by both engines, so the stress test cannot catch parsing bugs.
+5. **Asserts** check `parse_price` on valid, malformed, sub-tick and overflowing inputs. Both engines use the same copied parsing code, so the stress test cannot catch parsing bugs.
 6. **A bug the stress test originally missed.** The stress test first used 1-30 line inputs. After the cancel redesign, `addOrder` inserted every resting order twice. I found it when two versions of the engine disagreed on the benchmark input, then used the brute-force engine as the referee on the first 200 lines. The inputs are now 300 lines, so the book gets deep enough to exercise these paths.
 
 ## Performance
@@ -123,6 +123,7 @@ Order #5 buys all 50 from #1 and rests with 10. The market sell #6 then sweeps t
 - Every result is the median of 5 runs. Before/after comparisons are measured in the same session.
 - The Windows clock ticks about every 100 ns, so latencies are rounded to 0.1 µs.
 - Timings are printed to stderr, so the test outputs are unaffected.
+- The matching time includes the two clock reads per operation used for the latency percentiles, so throughput is slightly understated.
 
 ### Results
 
@@ -145,7 +146,7 @@ Order #5 buys all 50 from #1 and rests with 10. The market sell #6 then sweeps t
 | Max | 6,362 µs | 333 µs (~19x lower) |
 | Throughput | ~1.20M/sec | ~1.32M/sec |
 
-**Finding 2: cancel cost depends on how deep the book is.** On the normal workload, price levels are short, so cancels were already fast at the median (P50 0.2 µs, P99 1.4 µs). `gen_deep.cpp` models market makers: 100,000 resting orders on 10 price levels (about 10,000 per level), then 100,000 cancels in random order. There, searching the price level dominated. Storing a list iterator per order removed the search.
+**Finding 2: cancel cost depends on how deep the book is.** On the normal workload, price levels are short, so cancels were already fast at the median (P50 0.2 µs, P99 1.4 µs). `gen_deep.cpp` models market makers: 100,000 resting orders on 10 price levels (about 10,000 per level), then 100,000 cancels in random order. There, searching the price level dominated. Storing a list iterator per order removed the search. Both columns were measured with the earlier `std::map` price levels, so the comparison isolates the cancel change; with the current price arrays, the same workload measures P99.9 4.2 µs, max 211 µs and 0.085 s total (Finding 4).
 
 | Cancel latency (deep book) | Linear search | Saved iterator | Speed-up |
 |---|---|---|---|
@@ -178,5 +179,5 @@ With only about 200 price levels, a map lookup is about 8 steps and mostly stays
 - Cancel P99.9 on the normal workload is ~50 µs. Likely cause: "Cancel failed" messages are written to `cout` inside the timed region, and occasional buffer flushes land on single cancels. Not yet verified.
 - All trades are kept in memory and printed at the end. A real engine would stream them out.
 - Capacity is reserved from the known input size. A live system would pre-allocate for expected peak load at startup.
-- Known quirks: a non-numeric quantity stops reading input; state is global rather than in a class.
+- Known quirks: a token that fails to parse as a number (a non-numeric or too-large quantity, or `CANCEL abc`) stops reading the rest of the input; state is global rather than in a class.
 - Next: move all output out of the timed region; reuse memory for orders instead of allocating per order (memory pool); a bitmap to skip empty price levels quickly; a cycle-counter timer for sub-100 ns resolution; modify and IOC orders; split into a class and headers with CMake.

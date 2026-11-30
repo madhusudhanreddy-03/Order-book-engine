@@ -1,3 +1,5 @@
+$OutputEncoding = [System.Text.Encoding]::ASCII
+
 # stress.ps1: compare ob.exe and brute.exe on random inputs from gen.exe
 g++ -std=c++17 -O2 -Wall main.cpp -o ob;    if (-not $?) { "main.cpp failed to compile"; exit 1 }
 g++ -std=c++17 -O2 -Wall brute.cpp -o brute; if (-not $?) { "brute.cpp failed to compile"; exit 1 }

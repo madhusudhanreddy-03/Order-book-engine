@@ -17,7 +17,7 @@ Input:
     CANCEL id
 
 Output:
-    Invalid order/price and failed cancellation messages are printed while reading input.
+    Invalid order/price and failed cancel messages are printed in input order, before the trades
     After processing all commands, all trades are printed first,
     followed by the remaining order book.
 */
@@ -37,9 +37,7 @@ struct Order{
     int quantity;
 };
 
-// As the first priority is given to buyers whose bid is more we are adding a comparator to the bids map as by default it stores in asc order of keys here (prices) ...
-// Every price level in the book must contain at least one order.
-// Whenever the last order at a price level is removed, we erase that row.
+// Each side is an array indexed by price in ticks. best_bid/best_ask track the best non-empty level; count_bid/count_ask count resting orders, so an empty side is detected without scanning
 
 vector<list<Order>>bids(max_ticks+1);
 vector<list<Order>>asks(max_ticks+1);
@@ -48,9 +46,7 @@ long long best_ask=max_ticks+1;
 int count_bid=0;
 int count_ask=0;
 
-// This map stores each order using its ID, making cancellation faster without searching the entire order book
-// Fully traded orders are removed from this map.
-// Any remaining cleanup cases will be handled in week 2.
+// mp maps order id to {side, price, list iterator} for every resting order. Entries are added in addOrder and erased whenever an order leaves the book
 struct Loc{
     Side side;
     long long price;
@@ -291,7 +287,7 @@ void cancelOrder(int id){
                     best_bid=0;
                 }
                 else{
-                    while(bids[best_bid].empty() and count_bid>0){
+                    while(count_bid>0 and bids[best_bid].empty()){
                         best_bid--;
                     }
                 }
@@ -312,7 +308,7 @@ void cancelOrder(int id){
                     best_ask=max_ticks+1;
                 }
                 else{
-                    while(asks[best_ask].empty() and count_ask>0){
+                    while(count_ask>0 and asks[best_ask].empty()){
                         best_ask++;
                     }
                 }
