@@ -8,3 +8,7 @@ large.txt
 out.txt
 big2.txt
 deep.txt
+out*.txt
+s_*.txt
+small.txt
+main_map.cpp
