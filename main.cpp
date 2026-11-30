@@ -406,7 +406,7 @@ int main(){
     double p99=lat[(int)(0.99*sz)]/1000.0;
     double p999=lat[(int)(0.999*sz)]/1000.0;
     double mx=lat.back()/1000.0;
-    int sz1=lat.size();
+    int sz1=lat_cancel.size();
     double P50=lat_cancel[(int)(0.50*sz1)]/1000.0;
     double P99=lat_cancel[(int)(0.99*sz1)]/1000.0;
     double P999=lat_cancel[(int)(0.999*sz1)]/1000.0;

@@ -125,7 +125,7 @@ Order #5 buys all 50 from #1 and rests with 10. The market sell #6 then sweeps t
 
 ### Results
 
-**Normal workload:** 1,000,000 lines (820,416 orders, the rest cancels), generated with an earlier version of `gen.cpp` (uniformly random cancel ids, no invalid lines), seed 1
+**Normal workload:** 1,000,000 lines (820,416 orders, the rest cancels), generated with an earlier version of `gen.cpp` (uniformly random cancel ids, no invalid lines), seed 1.
 
 | Measure | Value |
 |---|---|
@@ -143,7 +143,7 @@ Order #5 buys all 50 from #1 and rests with 10. The market sell #6 then sweeps t
 | Max | 6,362 µs | 333 µs (~19x lower) |
 | Throughput | ~1.20M/sec | ~1.32M/sec |
 
-**Finding 2: cancel cost depends on how deep the book is.** On the normal workload, cancels took under 0.1 µs because price levels were short. `gen_deep.cpp` models market makers: 100,000 resting orders on 10 price levels (about 10,000 per level), then 100,000 cancels in random order. Here, searching the price level dominated. Storing a list iterator per order removed the search.
+**Finding 2: cancel cost depends on how deep the book is.** On the normal workload, cancels were fast at the median (P50 0.2 µs, P99 1.4 µs) because price levels there are short, but P99.9 was ~46 µs (likely output flushing; see Limitations). `gen_deep.cpp` models market makers: 100,000 resting orders on 10 price levels (about 10,000 per level), then 100,000 cancels in random order. Here, searching the price level dominated. Storing a list iterator per order removed the search.
 
 | Cancel latency | Linear search | Saved iterator | Speed-up |
 |---|---|---|---|
@@ -159,6 +159,7 @@ Order #5 buys all 50 from #1 and rests with 10. The market sell #6 then sweeps t
 
 - Single-threaded, synthetic random data, one machine. The numbers show relative improvements, not exchange-grade guarantees.
 - Clock resolution is about 100 ns, so sub-microsecond latencies are approximate.
+- Cancel P99.9 on the normal workload is ~46 µs. Likely cause: "Cancel failed" messages are written to `cout` inside the timed region, and occasional buffer flushes land on single cancels. Not yet verified.
 - All trades are kept in memory and printed at the end. A real engine would stream them out.
 - Capacity is reserved from the known input size. A live system would pre-allocate for expected peak load at startup.
 - Known quirks: a non-numeric quantity stops reading input; state is global rather than in a class.
