@@ -5,7 +5,7 @@ g++ -std=c++17 -O2 -Wall gen.cpp -o gen;     if (-not $?) { "gen.cpp failed to c
 
 $runs = 1000
 for ($seed = 1; $seed -le $runs; $seed++) {
-    $inp = @(.\gen.exe $seed)
+    $inp = @(.\gen.exe $seed 300)
     $a   = @($inp | .\ob.exe)
     $b   = @($inp | .\brute.exe)
     if (Compare-Object $a $b -SyncWindow 0) {

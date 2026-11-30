@@ -1,0 +1,183 @@
+Invalid price
+Cancel failed: #4 not found
+Invalid price
+Cancel failed: #40 not found
+Cancel failed: #20 not found
+Cancel failed: #13 not found
+Invalid order
+Cancel failed: #60 not found
+Invalid order
+Invalid price
+Cancel failed: #64 not found
+Cancel failed: #34 not found
+Invalid order
+Cancel failed: #16 not found
+Invalid price
+Cancel failed: #4 not found
+Cancel failed: #102 not found
+Cancel failed: #87 not found
+Cancel failed: #95 not found
+Cancel failed: #69 not found
+Cancel failed: #95 not found
+Invalid order
+Cancel failed: #74 not found
+Cancel failed: #61 not found
+Cancel failed: #94 not found
+Cancel failed: #51 not found
+Cancel failed: #125 not found
+Cancel failed: #134 not found
+TRADE buy #1 sell #7 17 @ 100.51
+TRADE buy #1 sell #10 2 @ 100.51
+TRADE buy #9 sell #10 37 @ 100.15
+TRADE buy #9 sell #12 10 @ 100.15
+TRADE buy #9 sell #13 3 @ 100.15
+TRADE buy #5 sell #13 3 @ 100.00
+TRADE buy #16 sell #13 13 @ 99.43
+TRADE buy #18 sell #13 9 @ 99.43
+TRADE buy #18 sell #17 19 @ 99.84
+TRADE buy #3 sell #20 24 @ 99.09
+TRADE buy #21 sell #17 3 @ 99.84
+TRADE buy #21 sell #14 14 @ 99.94
+TRADE buy #3 sell #22 20 @ 99.09
+TRADE buy #19 sell #22 14 @ 99.02
+TRADE buy #24 sell #14 7 @ 99.94
+TRADE buy #24 sell #15 10 @ 100.00
+TRADE buy #24 sell #11 16 @ 100.68
+TRADE buy #26 sell #25 5 @ 99.18
+TRADE buy #26 sell #11 4 @ 100.68
+TRADE buy #31 sell #29 27 @ 99.39
+TRADE buy #33 sell #30 27 @ 99.57
+TRADE buy #34 sell #30 23 @ 99.57
+TRADE buy #34 sell #38 10 @ 99.61
+TRADE buy #44 sell #40 41 @ 99.15
+TRADE buy #47 sell #40 5 @ 99.15
+TRADE buy #47 sell #38 12 @ 99.24
+TRADE buy #47 sell #39 29 @ 99.25
+TRADE buy #27 sell #48 47 @ 99.03
+TRADE buy #19 sell #48 3 @ 99.02
+TRADE buy #50 sell #39 5 @ 99.25
+TRADE buy #50 sell #42 12 @ 99.27
+TRADE buy #51 sell #42 19 @ 99.27
+TRADE buy #19 sell #53 2 @ 99.02
+TRADE buy #56 sell #42 1 @ 99.27
+TRADE buy #56 sell #41 4 @ 99.44
+TRADE buy #58 sell #59 43 @ 99.12
+TRADE buy #63 sell #41 9 @ 99.44
+TRADE buy #64 sell #41 4 @ 99.44
+TRADE buy #64 sell #57 6 @ 99.72
+TRADE buy #68 sell #57 31 @ 99.72
+TRADE buy #69 sell #57 8 @ 99.72
+TRADE buy #69 sell #35 30 @ 99.97
+TRADE buy #70 sell #35 6 @ 99.97
+TRADE buy #70 sell #45 17 @ 100.03
+TRADE buy #70 sell #71 20 @ 100.04
+TRADE buy #67 sell #71 15 @ 99.63
+TRADE buy #72 sell #61 7 @ 100.15
+TRADE buy #74 sell #61 20 @ 100.15
+TRADE buy #74 sell #54 4 @ 100.16
+TRADE buy #77 sell #76 46 @ 99.65
+TRADE buy #77 sell #54 1 @ 100.16
+TRADE buy #81 sell #79 4 @ 99.92
+TRADE buy #81 sell #54 12 @ 100.16
+TRADE buy #81 sell #37 24 @ 100.19
+TRADE buy #80 sell #83 10 @ 99.89
+TRADE buy #80 sell #87 21 @ 99.89
+TRADE buy #67 sell #87 12 @ 99.63
+TRADE buy #86 sell #87 5 @ 99.52
+TRADE buy #90 sell #37 3 @ 100.19
+TRADE buy #90 sell #36 25 @ 100.20
+TRADE buy #90 sell #85 14 @ 100.25
+TRADE buy #92 sell #85 18 @ 100.25
+TRADE buy #92 sell #43 12 @ 100.26
+TRADE buy #92 sell #66 2 @ 100.29
+TRADE buy #94 sell #66 18 @ 100.29
+TRADE buy #94 sell #78 12 @ 100.34
+TRADE buy #91 sell #95 12 @ 100.02
+TRADE buy #96 sell #95 13 @ 99.85
+TRADE buy #97 sell #95 24 @ 99.85
+TRADE buy #97 sell #98 22 @ 99.86
+TRADE buy #86 sell #100 22 @ 99.52
+TRADE buy #89 sell #100 27 @ 99.43
+TRADE buy #104 sell #99 27 @ 99.72
+TRADE buy #104 sell #98 13 @ 99.83
+TRADE buy #106 sell #98 13 @ 99.83
+TRADE buy #106 sell #101 28 @ 99.86
+TRADE buy #109 sell #103 17 @ 99.99
+TRADE buy #105 sell #111 27 @ 99.70
+TRADE buy #89 sell #111 14 @ 99.43
+TRADE buy #114 sell #103 28 @ 99.99
+TRADE buy #114 sell #78 9 @ 100.34
+TRADE buy #115 sell #116 4 @ 99.97
+TRADE buy #113 sell #116 20 @ 99.87
+TRADE buy #117 sell #116 17 @ 99.86
+TRADE buy #118 sell #78 1 @ 100.34
+TRADE buy #117 sell #119 20 @ 100.01
+TRADE buy #89 sell #119 3 @ 99.43
+TRADE buy #125 sell #123 15 @ 99.16
+TRADE buy #126 sell #123 1 @ 99.16
+TRADE buy #127 sell #123 9 @ 99.16
+TRADE buy #127 sell #119 4 @ 99.31
+TRADE buy #128 sell #120 4 @ 99.94
+TRADE buy #128 sell #78 10 @ 100.34
+TRADE buy #128 sell #124 3 @ 100.41
+TRADE buy #128 sell #112 22 @ 100.42
+TRADE buy #127 sell #129 9 @ 99.59
+TRADE buy #130 sell #112 1 @ 100.42
+TRADE buy #130 sell #108 27 @ 100.46
+TRADE buy #130 sell #121 6 @ 100.48
+TRADE buy #127 sell #131 17 @ 99.59
+TRADE buy #127 sell #133 3 @ 99.59
+TRADE buy #134 sell #133 11 @ 99.52
+TRADE buy #135 sell #133 11 @ 99.52
+TRADE buy #136 sell #133 6 @ 99.52
+TRADE buy #142 sell #140 43 @ 99.23
+TRADE buy #58 sell #143 7 @ 99.12
+TRADE buy #82 sell #143 34 @ 99.10
+TRADE buy #144 sell #140 5 @ 99.23
+TRADE buy #144 sell #133 8 @ 99.52
+TRADE buy #144 sell #139 8 @ 99.85
+TRADE buy #144 sell #147 5 @ 100.06
+TRADE buy #144 sell #150 10 @ 100.06
+TRADE buy #146 sell #150 1 @ 99.81
+TRADE buy #82 sell #155 2 @ 99.10
+TRADE buy #158 sell #152 37 @ 99.29
+TRADE buy #158 sell #154 13 @ 99.64
+TRADE buy #161 sell #154 6 @ 99.64
+TRADE buy #161 sell #153 16 @ 99.70
+TRADE buy #161 sell #145 3 @ 100.19
+TRADE buy #163 sell #164 15 @ 99.63
+TRADE buy #165 sell #164 16 @ 99.38
+TRADE buy #165 sell #162 22 @ 100.03
+TRADE buy #165 sell #145 4 @ 100.19
+TRADE buy #167 sell #166 20 @ 99.50
+TRADE buy #168 sell #166 11 @ 99.50
+TRADE buy #170 sell #145 23 @ 100.19
+TRADE buy #169 sell #171 15 @ 99.88
+BIDS:
+#169 BUY 21 @ 99.88
+#168 BUY 9 @ 99.55
+#156 BUY 49 @ 99.23
+#159 BUY 42 @ 99.16
+#82 BUY 6 @ 99.10
+#122 BUY 19 @ 99.08
+#84 BUY 33 @ 99.05
+#160 BUY 45 @ 99.04
+#55 BUY 40 @ 99.02
+ASKS:
+#145 SELL 10 @ 100.19
+#151 SELL 31 @ 100.24
+#157 SELL 30 @ 100.34
+#132 SELL 48 @ 100.41
+#121 SELL 23 @ 100.48
+#62 SELL 38 @ 100.51
+#11 SELL 25 @ 100.68
+#8 SELL 36 @ 100.77
+#141 SELL 41 @ 100.82
+#107 SELL 43 @ 100.86
+#138 SELL 47 @ 100.88
+#88 SELL 11 @ 100.90
+#149 SELL 8 @ 100.90
+#46 SELL 10 @ 100.92
+#23 SELL 23 @ 100.93
+#137 SELL 13 @ 100.93
+#75 SELL 20 @ 100.97

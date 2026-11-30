@@ -153,13 +153,11 @@ bool validate_order(const string &side_str,int quantity){
 }
 void addOrder(const Order &o){
     if(o.side==Side::Buy){
-        bids[o.price].push_back(o);
         auto &row=bids[o.price];
         row.push_back(o);
         mp[o.id]={o.side,o.price,prev(row.end())};
     }
     else{
-        asks[o.price].push_back(o);
         auto &row=asks[o.price];
         row.push_back(o);
         mp[o.id]={o.side,o.price,prev(row.end())};
