@@ -95,8 +95,7 @@ void unlink(Level& L,int i){
     L.tail=p;
 }
 
-// mp maps order id to its node index in pool for every resting order. Entries are added in addOrder and erased whenever an order leaves the book
-unordered_map<int,int>mp;
+vector<int>loc;
 struct Trade{
     int buyOrderId;
     int sellOrderId;
@@ -221,7 +220,7 @@ void addOrder(const Order &o){
             best_ask=o.price;
         }
     }
-    mp[o.id]=i;
+    loc[o.id]=i;
 }
 // Every trade happens at the price of the order already present in the book. For market orders, we use LLONG_MAX (BUY) or 0 (SELL) so they can match at any available price. If some quantity is still left, we add it to the book only for limit orders.
 void processOrder(Order o,bool is_market){
@@ -240,18 +239,17 @@ void processOrder(Order o,bool is_market){
                     ord.quantity-=o.quantity;
                     o.quantity=0;
                     if(!ord.quantity){
-                        mp.erase(ord.id);
+                        loc[ord.id]=-1;
                         unlink(orders,h);
                         free_node(h);
                         count_ask--;
                     }
-                    mp.erase(o.id);
                     break;
                 }
                 else{
                     Trades.push_back({o.id,ord.id,ord.price,ord.quantity});
                     o.quantity-=ord.quantity;
-                    mp.erase(ord.id);
+                    loc[ord.id]=-1;
                     unlink(orders,h);
                     free_node(h);
                     count_ask--;
@@ -283,18 +281,17 @@ void processOrder(Order o,bool is_market){
                     ord.quantity-=o.quantity;
                     o.quantity=0;
                     if(!ord.quantity){
-                        mp.erase(ord.id);
+                        loc[ord.id]=-1;
                         unlink(orders,h);
                         free_node(h);
                         count_bid--;
                     }
-                    mp.erase(o.id);
                     break;
                 }
                 else{
                     Trades.push_back({ord.id,o.id,ord.price,ord.quantity});
                     o.quantity-=ord.quantity;
-                    mp.erase(ord.id);
+                    loc[ord.id]=-1;
                     unlink(orders,h);
                     free_node(h);
                     count_bid--;
@@ -315,17 +312,12 @@ void processOrder(Order o,bool is_market){
     if(o.quantity>0 and !is_market){
         addOrder(o);
     }
-    else{
-        mp.erase(o.id);
-    }
     return;
 }
 bool cancelOrder(int id){
-    auto it=mp.find(id);
-    if(it==mp.end()){
-        return false;
-    }
-    int i=it->second;
+    if(id<=0 or id>=(int)loc.size() or loc[id]==-1)
+    return false;
+    int i=loc[id];
     Side side=pool[i].o.side;
     long long price=pool[i].o.price;
     if(side==Side::Buy){
@@ -369,7 +361,7 @@ bool cancelOrder(int id){
         }
     }
     cancel_ok++;
-    mp.erase(it);
+    loc[id]=-1;
     free_node(i);
     return true;
 }
@@ -470,7 +462,7 @@ int main(){
     lat.reserve(commands.size());
     lat_cancel.reserve(commands.size());
     Trades.reserve(commands.size());
-    mp.reserve(commands.size());
+    loc.assign(id_assign,-1);
     msgs.reserve(commands.size());
     int order_cnt=0;
     for(auto &c:commands){
