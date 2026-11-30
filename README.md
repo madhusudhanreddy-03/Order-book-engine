@@ -1,4 +1,5 @@
 # Limit Order Book Matching Engine (C++)
+![CI](https://github.com/madhusudhanreddy-03/Order-book-engine/actions/workflows/ci.yml/badge.svg)
 
 A single-threaded limit order book and matching engine written in C++17. It supports limit orders, market orders and cancels with price-time priority, and it is checked against an independently written brute-force engine on thousands of random inputs.
 
@@ -128,6 +129,8 @@ After building with CMake (see Build and run), run:
 python run_tests.py   # fixed tests
 python stress.py      # random stress test
 ```
+
+Both scripts also run automatically on every push: GitHub Actions builds the project on Linux and runs them (see `.github/workflows/ci.yml`).
 
 On Windows, `run_tests.ps1` and `stress.ps1` are an alternative that compiles with g++ directly and runs the same tests.
 
