@@ -1,5 +1,5 @@
 ## Baseline (Nov 27)
-- Input: gen.exe seed 1, 1,000,000 lines (820,416 orders, rest cancels)
+- Input: gen.exe seed 1 (earlier generator version), 1,000,000 lines (820,416 orders, rest cancels)
 - Measures: reading + parsing + matching (end to end)
 - Median of 5 runs: 1.391 s → ~590,000 orders/sec
 - Range: 1.124 – 1.674 s
@@ -31,9 +31,9 @@
 - Input: gen_deep seed 1: 100,000 resting orders on 10 price levels (~10,000 per row), then 100,000 shuffled cancels (all succeed)
 - Cancel latency, median of 5: P50 43.9 us | P99 552 us | P99.9 954 us | Max 12.7 ms
 - Total matching time: 8.07 s
-- On the normal input (big2.txt), cancels were < 0.1 us: rows there are short
+- On the normal input (big2.txt), cancels appeared < 0.1 us; that was a measurement bug (see Nov 30 corrections). Real values: P50 0.2 us, P99 1.4 us.
 
-## Cancel: direct erase with saved list iterator (Nov 28)
+## Cancel: direct erase with saved list iterator (Nov 28) — numbers invalid, see Nov 30 correction
 - Change: mp stores {side, price, list iterator}; cancel erases directly instead of searching the row
 - Deep book (gen_deep seed 1), cancel latency, median of 5, before → after:
   - P50: 43.9 → 0.5 us (~88x)
@@ -43,3 +43,22 @@
   - Total matching: 8.07 s → 0.090 s (~90x)
 - Complexity: O(log P + k) → O(log P)
 
+## Correction: cancel percentile indexing (Nov 30)
+- Bug: cancel percentiles were indexed with lat.size() (order count) instead of lat_cancel.size(), so on big.txt/big2.txt they read unwritten memory and showed 0 us.
+- Unaffected: order latencies, throughput, cancel max, and deep-book cancel percentiles (equal list sizes there).
+- Correct values are in the "Fixed map version" and "Price-indexed arrays" entries below.
+
+## Correction: duplicate-insertion bug (Nov 30)
+- Bug: after the cancel-iterator change (Nov 28), addOrder pushed every resting order twice on main.
+- Found when the map and array versions gave different output on big.txt; brute agreed with the array version on the first 200 lines.
+- Invalid until re-measured: deep-book "after iterator" numbers, Finding 3's 0.399 s, the 2.05M orders/sec headline, and the "P99.9 rose to 6.3 us" observation.
+- Fix: removed the duplicate push_back; stress test now uses 300-line inputs.
+
+## Fixed map version, re-measured (Nov 30, median of 5)
+- big.txt: matching 0.354 s (~2.32M orders/sec); order P50/P99/P99.9 0.2/0.7/2.3 us, max 295 us; cancel P50/P99/P99.9 0.2/1.4/52.7 us, max 257 us; 19,141 of 179,584 cancels succeed
+- deep.txt: matching 0.097 s; cancel P50/P99/P99.9 0.5/1.1/9.3 us, max 290 us
+
+## Price-indexed arrays (Nov 30, same session, median of 5)
+- big.txt: load 0.321 s; matching 0.319 s (~2.57M orders/sec, ~3.1M ops/sec); order P50/P99/P99.9 0.2/0.6/2.0 us, max 302 us; cancel P50/P99/P99.9 0.2/1.4/55.0 us, max 358 us
+- deep.txt: matching 0.085 s; cancel P50/P99/P99.9 0.5/1.1/4.2 us, max 211 us
+- vs map: ~1.11x faster on big.txt, ~1.14x on deep.txt
