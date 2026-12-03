@@ -123,3 +123,32 @@
   - Cancel P50/P99/P99.9: 0.1/0.5/0.8 -> 0.1/0.5/0.9 us
 - Cancel P99.9 on big.txt is 1.0 us for both builds (0.7 us on Nov 30): day-to-day drift, not a regression.
 - Max values not recorded (vary widely between runs).
+
+## Real data: LOBSTER AAPL replay (Dec 3, interleaved with big.txt, median of 5)
+- Data: LOBSTER free sample, AAPL 2012-06-21 (Nasdaq), 9:30-10:30, message file only (AAPL_2012-06-21_34200000_37800000_message_50.csv, 91,997 events). Not in the repo (data/ in .gitignore).
+- Events: type 1: 44,256, type 2: 469, type 3: 41,004, type 4: 4,067, type 5: 2,201, types 6/7: 0.
+- Type 4 direction = side of the resting order: all 4,055 type 4 events on orders seen as type 1 have that order's direction (0 differ).
+- convert_lobster.py -> real.txt, real_expected.csv:
+  - Lines written: 89,712 (BUY 21,750, SELL 22,506, BUY IOC 2,220, SELL IOC 1,835, CANCEL 40,932, MODIFY 469; no partial cancel reached 0)
+  - Skipped: 2,285 (type 5 hidden: 2,201; type 3 unknown id: 72; type 4 unknown id: 12). The 19 sub-cent rows are all type 5.
+  - Expected trades: 4,055
+- check_real.py, per IOC:
+  - Exact: 3,989 (98.4%)
+  - Same price and qty, different resting order: 36 (0.9%)
+  - Different price: 28 (0.7%)
+  - No fill: 2 (<0.1%)
+  - Other: 0
+  - Engine trades: 4,104. 70 (in 50 IOCs) hit an order fully executed earlier in the real data. 1 trade between two limit orders, no IOC (buy #46401 sell #46462 100 @ 585.55).
+- Real book: at most 413 resting orders on 240 price levels (following the real data).
+- Benchmark: cmake --build build (up to date), then 5 rounds of (real.txt, big.txt).
+  - Lines: 89,712 / 1,000,000
+  - Cancels: 40,932 (46%) / 179,584 (18%); modifies: 469 / 0
+  - Load: 0.021 / 0.234 s
+  - Matching: 0.0112 / 0.165 s (runs 0.0108-0.0115 vs 0.1557-0.1745)
+  - ~4.30M / ~4.99M orders/sec; ~7.99M / ~6.08M ops/sec
+  - Order P50/P99/P99.9: 0.1/0.1/0.4 / 0.1/0.3/0.6 us
+  - Cancel P50/P99/P99.9: 0.1/0.1/0.3 / 0.1/0.5/0.7 us
+  - Modify P50/P99/P99.9: 0.1/0.1/0.3 us / none
+- big.txt matching 0.165 s here vs 0.152 s in the Totals entry above: day-to-day drift.
+- Real run is ~11 ms with a small book: noisy, and not a deep-book test.
+- Max values not recorded (vary widely between runs).

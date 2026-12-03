@@ -196,6 +196,55 @@ On Windows, `run_tests.ps1` and `stress.ps1` are an alternative that compiles wi
 5. **Asserts** check `parse_price` on valid, malformed, sub-tick and overflowing inputs. Both engines use the same copied parsing code, so the stress test cannot catch parsing bugs.
 6. **A bug the stress test originally missed.** The stress test first used 1-30 line inputs. After the cancel redesign, `addOrder` inserted every resting order twice. I found it when two versions of the engine disagreed on the benchmark input, then used the brute-force engine as the referee on the first 200 lines. The inputs are now 300 lines, so the book gets deep enough to exercise these paths.
 
+## Replaying a real trading day
+
+To check the engine against a real exchange, I replayed real Nasdaq order flow through it and compared its trades with the trades that actually happened.
+
+**Data.** The free LOBSTER sample for Apple (AAPL) on 2012-06-21, traded on Nasdaq: `AAPL_2012-06-21_34200000_37800000_message_50.csv`, the first hour of trading (9:30-10:30), 91,997 events. Only the message file is used; the order book file is not needed. The data is not included in the repo: download the sample from lobsterdata.com and put the message file in `data\lobster\` (`data/` is in `.gitignore`). Each row is: time, event type, order id, size, price (dollars × 10,000) and direction (1 = buy, -1 = sell). For an execution, the direction is the side of the resting order that was executed. I confirmed this from the file itself: all 4,055 executions of orders placed inside the file have the same direction as the order they executed.
+
+**How events are converted.** `convert_lobster.py` (Python standard library only) writes `real.txt` in the engine's input format, and `real_expected.csv` with one row per real trade. It keeps a map from LOBSTER order id to engine id (the engine gives every BUY/SELL line the next id) and each order's remaining size.
+
+| LOBSTER event | In this file | Engine line | Why |
+|---|---|---|---|
+| 1 new limit order | 44,256 | `BUY`/`SELL <size> <price>` | The price is divided by 100 to get ticks (0.01) |
+| 2 partial cancel | 469 | `MODIFY <id> <remaining> <price>` (`CANCEL` if nothing remains) | Same price and a lower quantity keeps the queue position, as on the exchange |
+| 3 full delete | 41,004 | `CANCEL <id>` | |
+| 4 visible execution | 4,067 | IOC on the opposite side, with the executed size and price | The file records the resting order that was hit, not the incoming order that hit it. An IOC of exactly that size and price stands in for the incoming order, and it never rests, so it cannot leave anything behind in the book |
+| 5 hidden execution | 2,201 | skipped | Hidden orders never appear in the file, so they are not in the book |
+| 6 cross trade, 7 halt | 0 | skipped | |
+
+Each type 4 event becomes one expected trade: the resting order's engine id, the IOC's engine id, the size and the price.
+
+**What was skipped and why.** The 2,201 hidden executions (above); 72 deletes and 12 executions of orders placed before 9:30, which the engine never saw; and prices that are not a whole cent (19 rows, all of them hidden executions, so already skipped). The result is 89,712 engine lines (44,256 limit orders, 4,055 IOCs, 40,932 cancels, 469 modifies) and 4,055 expected trades.
+
+**Result.** `check_real.py` runs `build\ob.exe` on `real.txt`, groups the engine's trades by the IOC that took part, and compares each IOC with its expected trade:
+
+| Outcome per IOC | Count | Share |
+|---|---|---|
+| Exact: same resting order, quantity and price | 3,989 | 98.4% |
+| Same price and quantity, different resting order | 36 | 0.9% |
+| Different price | 28 | 0.7% |
+| No fill | 2 | <0.1% |
+
+The engine made 4,104 trades in all. 70 of them (in 50 IOCs) hit an order that had already been fully executed in the real data, and one was between two limit orders, with no IOC involved.
+
+**Why some trades differ.** All three causes start where the exchange did something a strict price-time engine cannot do; the other two are knock-on effects of the first.
+
+1. **The exchange sometimes filled a newer order first (36 IOCs).** Two sell orders rested at 585.01: #1434 (100 shares) arrived before #1435 (100 shares). The real buyer was filled by #1435, while #1434 stayed in the book until it was deleted 9 ms later. Strict price-time priority must fill #1434 first, so the engine does. The message file does not say why; the likely reason is Nasdaq order types whose place in the queue is not their arrival time.
+2. **Orders that traded in reality stay in the engine's book (28 IOCs at a different price).** When the engine fills a different order than the real one, the order that really traded is left in the engine's book. In the real data it was fully executed, so no cancel ever comes for it. Later IOCs trade with it, usually at a better price than the real trade. Once, an incoming limit order crossed such an order and traded, which never happened in reality.
+3. **Orders still resting in reality are already used up in the engine (2 IOCs with no fill).** The reverse case: real IOC #4271 took all 100 shares from #342, but the engine first took 10 shares from the older #171 at the same price. When the real executions of #171 (7 and 3 shares) arrived, the engine had nothing left at that price.
+
+The effect stays small: over the whole hour, 98.4% of IOCs still match the real trade exactly.
+
+Run it:
+
+```powershell
+cmake --build build
+python convert_lobster.py   # reads data\lobster\*_message_50.csv (or a path given as the first argument), writes real.txt and real_expected.csv
+python check_real.py        # per-IOC report; always exits with 0
+cmd /c "build\ob.exe < real.txt > out_real.txt"   # timings print to stderr
+```
+
 ## Performance
 
 ### Setup
@@ -208,7 +257,7 @@ On Windows, `run_tests.ps1` and `stress.ps1` are an alternative that compiles wi
 ### Method
 
 - The program first loads every command into memory, then times only the matching. File reading and parsing are timed separately.
-- Each order, cancel and modify is timed individually with `std::chrono::steady_clock` to get latency percentiles. Modify percentiles are printed only when the input has MODIFY lines; the benchmark inputs have none.
+- Each order, cancel and modify is timed individually with `std::chrono::steady_clock` to get latency percentiles. Modify percentiles are printed only when the input has MODIFY lines; the synthetic benchmark inputs have none, and the real-data replay in Finding 9 has 469.
 - Every result is the median of 5 runs. Before/after comparisons are measured in the same session.
 - The Windows clock ticks about every 100 ns, so latencies are rounded to 0.1 µs.
 - Timings are printed to stderr, so the test outputs are unaffected.
@@ -326,17 +375,38 @@ Individual matching times overlapped: 0.1463-0.1611 s before and 0.1459-0.1564 s
 
 **The padding lesson.** The first IOC/FOK version stored the time-in-force as an `int` in `Command`, the record each input line is loaded into. That grew `Command` from 40 to 48 bytes, and matching on the normal workload became about 5% slower. `Command` has 3 unused padding bytes after its `bool is_market`, so storing the time-in-force as a `char` there brought it back to 40 bytes, and the slowdown fell to about 3%. The matching loop reads every `Command` in order, so the likely reason is simply that a 20% larger record means 20% more memory to read (about 8 MB more for 1M lines). The lesson: check `sizeof` when adding a field to a struct on the hot path, and use existing padding before adding new bytes.
 
+**Finding 9: on real order flow, the engine works through an hour of AAPL in about 11 ms.** `real.txt` (the replay in "Replaying a real trading day") and `big.txt` were run interleaved in one session, 5 rounds of each, after `cmake --build build`:
+
+| Measure | Real AAPL hour (`real.txt`) | Synthetic (`big.txt`) |
+|---|---|---|
+| Lines | 89,712 | 1,000,000 |
+| Cancels | 40,932 (46%) | 179,584 (about 18%) |
+| Modifies | 469 | 0 |
+| Load (read and parse) | 0.021 s | 0.234 s |
+| Matching | 0.0112 s | 0.165 s |
+| Throughput | ~4.30M orders/sec (~7.99M ops/sec) | ~4.99M orders/sec (~6.08M ops/sec) |
+| Order P50 / P99 / P99.9 | 0.1 / 0.1 / 0.4 µs | 0.1 / 0.3 / 0.6 µs |
+| Cancel P50 / P99 / P99.9 | 0.1 / 0.1 / 0.3 µs | 0.1 / 0.5 / 0.7 µs |
+| Modify P50 / P99 / P99.9 | 0.1 / 0.1 / 0.3 µs | none |
+
+Ops/sec is higher on the real data because almost half of its lines are cancels, which are cheaper than orders. Orders/sec is lower for the same reason: it divides only the order lines by the time spent on all lines. The real orders include the 4,055 IOC lines, and all 469 modifies lower the quantity at the same price, so they all take the keep-place path.
+
+Caution: the real run is only about 11 ms (individual runs 0.0108-0.0115 s), so one interruption by the OS would move it noticeably. The book is also small: following the real data, at most 413 orders rest at once, on at most 240 price levels, so everything stays in cache. This shows the engine keeps up with real order flow with room to spare, not how it behaves on a deep book. `big.txt` matched in 0.165 s here against 0.152 s in Finding 8: drift between sessions, so compare only within one session.
+
 **Lessons from measurement bugs.** Two bugs affected earlier numbers and are corrected above. (1) Cancel percentiles were indexed with the order count instead of the cancel count, so they read unwritten memory and showed 0 µs. (2) The duplicate-insertion bug in Testing item 6 made one version's P99.9 look like 6.3 µs; with the bug fixed it is 2.3 µs. Both were found by distrusting numbers that looked too good or unexplained, and checking them against the reference engine.
 
 ## Limitations and next steps
 
 - Single-threaded, synthetic random data, one machine. The numbers show relative improvements, not exchange-grade guarantees.
+- The real-data replay covers one hour of one stock (AAPL) on one day in 2012. It is one sample of real order flow, not a general result.
+- The replay ignores timestamps: lines are processed back to back, so it measures how fast the engine works through the events, not its behaviour under real arrival times and bursts.
+- Hidden orders are not modelled: hidden executions (2,201 in the sample) are skipped, and the engine has no hidden or reserve order type, so hidden liquidity never takes part in matching.
 - Prices are limited to 0.01-10,000.00, because each side is an array of 1,000,001 levels (8 MB per side). Moving the best price past empty levels costs one step per empty level, which is cheap here but would hurt with sparse, wide books.
 - Clock resolution is about 100 ns, so sub-microsecond latencies are approximate.
 - All trades are kept in memory and printed at the end. A real engine would stream them out.
 - A FOK order counts the available quantity before trading, walking one price slot at a time from the best opposite price toward its limit, including empty slots, and visiting every resting order on the way. On a wide or sparse book this costs O(price levels + orders) per FOK, even for a FOK that is then killed.
 - Capacity is reserved from the known input size: the trades vector, the node pool (one slot per valid order) and `loc` (one entry per order id). A live system would pre-allocate for expected peak load at startup. `loc` also grows by 4 bytes for every id ever assigned, resting or not, so a long-running system would need to reuse ids or map them into a bounded range.
 - Few generated MODIFYs hit a resting order: in one sample, only about 21% of valid MODIFY lines targeted an order still in the book, and the rest took the "Modify failed" path. The stress test therefore exercises the keep-place and re-entry paths less than the line mix suggests; the fixed tests cover each of them directly.
-- The benchmark inputs contain no IOC, FOK or MODIFY lines, so the latency of those commands has not been measured.
+- The synthetic benchmark inputs contain no IOC, FOK or MODIFY lines. The real-data replay in Finding 9 measures MODIFY latency (469 modifies, all lowering the quantity at the same price, so all on the keep-place path) and includes its 4,055 IOC lines in the order latencies. IOC latency on its own, FOK, and modifies that re-enter the book have not been measured.
 - Known quirk: state is global rather than in a class.
 - Next: a bitmap to skip empty price levels quickly (it would also speed up the FOK count); a cycle-counter timer for sub-100 ns resolution; a benchmark workload with IOC, FOK and MODIFY lines; split into a class and headers with CMake.

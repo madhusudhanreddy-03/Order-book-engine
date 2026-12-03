@@ -16,3 +16,6 @@ small.txt
 main_map.cpp
 build/
 __pycache__/
+data/
+real.txt
+real_expected.csv
