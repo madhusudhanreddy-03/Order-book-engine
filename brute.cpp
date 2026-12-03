@@ -19,6 +19,7 @@ struct Order{
     Side side;
     long long price;
     int quantity;
+    long long arrival;
 };
 struct Trade{
     int buyOrderId;
@@ -30,6 +31,7 @@ struct Trade{
 // every order which is still waiting, in the order they arrived
 vector<Order>book;
 vector<Trade>Trades;
+long long arrival_counter=0;
 
 string formatPrice(long long price){
     string value;
@@ -183,6 +185,20 @@ int parse_line(string &line,vector<string> &words,Order &o,bool &is_market,int &
         }
         return 1;
     }
+    if(words[0]=="MODIFY"){
+        int new_quantity=0;
+        if(words.size()!=4 or !parse_int(words[1],cancel_id) or !parse_int(words[2],new_quantity) or new_quantity<=0){
+            return 4;
+        }
+        if(words[3]=="MKT"){
+            return 4;
+        }
+        if(!parse_price(words[3],o.price)){
+            return 6;
+        }
+        o.quantity=new_quantity;
+        return 5;
+    }
     int quantity=0;
     if((words.size()!=3 and words.size()!=4) or !parse_int(words[1],quantity)){
         return 2;
@@ -227,8 +243,7 @@ int parse_line(string &line,vector<string> &words,Order &o,bool &is_market,int &
 
 // returns the index of the best order on the opposite side of o, or -1 if there is none.
 // for a buyer the best seller is the cheapest one, for a seller the best buyer is the one paying most.
-// if two orders have the same price the one with smaller id wins, because ids are given in arrival order
-// so smaller id means it has been waiting longer.
+// if two orders have the same price the one with the smaller arrival number wins, because it has been waiting longer.
 int findBest(const Order &o){
     int best=-1;
     for(int i=0;i<(int)book.size();i++){
@@ -250,7 +265,7 @@ int findBest(const Order &o){
                 better=true;
             }
         }
-        if(book[i].price==book[best].price and book[i].id<book[best].id){
+        if(book[i].price==book[best].price and book[i].arrival<book[best].arrival){
             better=true;
         }
         if(better){
@@ -308,6 +323,8 @@ void processOrder(Order o,bool is_market,int tif){
     }
     // only limit orders wait in the book, whatever is left of a market order is dropped
     if(o.quantity>0 and !is_market and tif==0){
+        arrival_counter++;
+        o.arrival=arrival_counter;
         book.push_back(o);
     }
 }
@@ -322,6 +339,27 @@ void cancelOrder(int id){
     }
     cout<<"Cancel failed: #"<<id<<" not found\n";
 }
+void modifyOrder(int id,int quantity,long long price){
+    int pos=-1;
+    for(int i=0;i<(int)book.size();i++){
+        if(book[i].id==id){
+            pos=i;
+        }
+    }
+    if(pos==-1){
+        cout<<"Modify failed: #"<<id<<" not found\n";
+        return;
+    }
+    if(book[pos].price==price and quantity<=book[pos].quantity){
+        book[pos].quantity=quantity;
+        return;
+    }
+    Order o=book[pos];
+    book.erase(book.begin()+pos);
+    o.quantity=quantity;
+    o.price=price;
+    processOrder(o,false,0);
+}
 
 // main.cpp prints bids from highest price and asks from lowest price,
 // and inside the same price the older order first. so we sort the same way here.
@@ -329,13 +367,13 @@ bool cmp_bids(const Order &a,const Order &b){
     if(a.price!=b.price){
         return a.price>b.price;
     }
-    return a.id<b.id;
+    return a.arrival<b.arrival;
 }
 bool cmp_asks(const Order &a,const Order &b){
     if(a.price!=b.price){
         return a.price<b.price;
     }
-    return a.id<b.id;
+    return a.arrival<b.arrival;
 }
 void print_book(){
     vector<Order>buys,sells;
@@ -387,6 +425,14 @@ int main(){
         }
         if(r==4){
             cout<<"Invalid order\n";
+            continue;
+        }
+        if(r==5){
+            modifyOrder(cancel_id,o.quantity,o.price);
+            continue;
+        }
+        if(r==6){
+            cout<<"Invalid price\n";
             continue;
         }
         o.id=id_assign;
