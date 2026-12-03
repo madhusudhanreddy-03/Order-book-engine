@@ -88,3 +88,38 @@
 - Memory: sizeof(Node) 32 B, sizeof(Level) 8 B. Levels 8,000,008 B per side, 16.0 MB both sides (std::list levels: 24,000,024 B per side). Pool for big.txt: 769,942 valid orders x 32 B = 24,638,144 B. loc: 820,417 x 4 B = 3,281,668 B.
 - Absolute times drift between days: ob_main.exe (same main.cpp as the "no output inside the timed loop" build, 0.242 s then) measured 0.261 s here. Compare same-session ratios only.
 - Max values not recorded (vary widely between runs).
+
+## Line-by-line input reading (Dec 3)
+- Change: read each line with getline, strip a trailing \r, split on spaces/tabs. A malformed line is rejected on its own ("Invalid order"; BUY/SELL lines still use an id, CANCEL/MODIFY lines don't) and reading continues.
+- Removes the old quirk where a non-numeric token (cin >> failing) stopped reading the rest of the input.
+- big.txt: load 0.317 -> 0.212 s; matching unchanged.
+
+## IOC and FOK (Dec 3)
+- Change: optional 4th word IOC/FOK on BUY/SELL lines. IOC trades up to the limit and drops the leftover. FOK counts available quantity first (stops when enough, when the price passes the limit, or when every resting order on that side is counted); if not enough: no trades, "FOK killed: #id". Neither rests.
+- First version (tif as int): sizeof(Command) 40 -> 48 B; matching ~5% slower on big.txt.
+- Second version (tif as char in existing padding after is_market): sizeof(Command) back to 40 B; matching 0.1508 -> 0.1553 s (~3% slower).
+- Trades reserved for the worst case.
+
+## MODIFY (Dec 3)
+- Change: MODIFY <id> <qty> <price>, qty = new remaining quantity. Same price and qty <= current keeps queue position; higher qty or new price removes the order and re-enters it as a new incoming order with the same id (may trade; leftover goes to the back of the queue). Not resting: "Modify failed: #id not found".
+- brute.cpp: time priority now from an arrival counter instead of the id (a modified order keeps its id but can lose its place).
+- Trades reserved as 2 x (valid orders + valid modifies).
+- big.txt matching: 0.1530 vs 0.1518 s (within noise).
+
+## Totals: before vs after IOC/FOK/MODIFY (Dec 3, interleaved in one session, median of 5)
+- Builds: ob_before_orders.exe (line-by-line reading, before IOC/FOK/MODIFY), build\ob.exe (current). cmake --build build first (up to date). 5 rounds of (before, ob) on big.txt, then 5 on deep.txt.
+- Output byte-identical on big.txt and deep.txt (fc: "FC: no differences encountered"). Neither input contains IOC, FOK or MODIFY lines.
+- big.txt, before -> ob:
+  - Load: 0.213 / 0.216 s
+  - Matching: 0.1502 -> 0.1515 s (~1% slower, within noise; runs 0.1463-0.1611 vs 0.1459-0.1564)
+  - ~5.46M -> ~5.42M orders/sec; ~6.66M -> ~6.60M ops/sec (1,000,000 lines)
+  - Order P50/P99/P99.9: 0.1/0.3/0.6 -> 0.1/0.3/0.6 us
+  - Cancel P50/P99/P99.9: 0.1/0.5/1.0 -> 0.1/0.5/1.0 us
+- deep.txt, before -> ob:
+  - Load: 0.036 / 0.036 s
+  - Matching: 0.0323 -> 0.0304 s (within noise; runs 0.0310-0.0361 vs 0.0295-0.0319)
+  - ~3.10M -> ~3.28M orders/sec; ~6.20M -> ~6.57M ops/sec (200,000 lines)
+  - Order P50/P99/P99.9: 0.1/0.1/0.3 -> 0.1/0.1/0.3 us
+  - Cancel P50/P99/P99.9: 0.1/0.5/0.8 -> 0.1/0.5/0.9 us
+- Cancel P99.9 on big.txt is 1.0 us for both builds (0.7 us on Nov 30): day-to-day drift, not a regression.
+- Max values not recorded (vary widely between runs).

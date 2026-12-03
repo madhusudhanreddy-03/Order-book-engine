@@ -1,19 +1,22 @@
 # Limit Order Book Matching Engine (C++)
 ![CI](https://github.com/madhusudhanreddy-03/Order-book-engine/actions/workflows/ci.yml/badge.svg)
 
-A single-threaded limit order book and matching engine written in C++17. It supports limit orders, market orders and cancels with price-time priority, and it is checked against an independently written brute-force engine on thousands of random inputs.
+A single-threaded limit order book and matching engine written in C++17. It supports limit and market orders (optionally IOC or FOK), cancels and modifies with price-time priority, and it is checked against an independently written brute-force engine on thousands of random inputs.
 
-On my machine, with synthetic data: **about 5.3 million orders/sec (about 6.5 million operations/sec including cancels), with P99 latency of 0.3 µs** on a 1M-line workload. Cancelling an order from a 10,000-deep price level takes **0.2 µs (P50)**. Replacing the original linear search over the price level made those cancels about 88x faster (Finding 2).
+On my machine, with synthetic data: **about 5.4 million orders/sec (about 6.6 million operations/sec including cancels), with P99 latency of 0.3 µs** on a 1M-line workload. Cancelling an order from a 10,000-deep price level takes **0.1 µs (P50)**. Replacing the original linear search over the price level made those cancels about 88x faster (Finding 2).
 
 ## Features
 
 - Limit orders: trade at the limit price or better; any leftover quantity rests in the book
 - Market orders: trade at the best available prices; any leftover quantity is dropped
+- IOC (immediate-or-cancel): trade what is available up to the limit, drop the leftover
+- FOK (fill-or-kill): trade the full quantity immediately, or do nothing
 - Cancels by order id
+- Modifies by order id: change a resting order's remaining quantity and price, keeping its queue position only when the change cannot jump the queue
 - Price-time priority: best price first, and at the same price, the order that arrived first
 - Partial fills, and orders that sweep through several price levels
 - Prices stored as integer ticks (1 tick = 0.01), never as floating point
-- Input validation: rejects bad sides, non-positive quantities, and negative, zero, malformed, sub-tick or out-of-range prices (valid range 0.01 to 10,000.00)
+- Input validation: rejects bad sides, non-positive quantities, and negative, zero, malformed, sub-tick or out-of-range prices (valid range 0.01 to 10,000.00). Each line is checked on its own, so a malformed line is reported and reading continues
 
 ## Build and run
 
@@ -66,14 +69,24 @@ cmd /c "ob.exe < big.txt > out.txt"        # timings print to stderr
 One command per line:
 
 ```
-BUY|SELL <quantity> <price>     limit order, e.g. BUY 60 101.00
-BUY|SELL <quantity> MKT         market order, e.g. SELL 70 MKT
-CANCEL <id>                     cancel a resting order, e.g. CANCEL 3
+BUY|SELL <quantity> <price> [IOC|FOK]   limit order, e.g. BUY 60 101.00 or BUY 60 101.00 IOC
+BUY|SELL <quantity> MKT [IOC|FOK]       market order, e.g. SELL 70 MKT
+CANCEL <id>                             cancel a resting order, e.g. CANCEL 3
+MODIFY <id> <quantity> <price>          change a resting order, e.g. MODIFY 4 30 99.50
 ```
 
-Every order line gets an id (1, 2, 3, ...) in the order it arrives, including rejected ones. Cancel lines do not get an id.
+Every BUY/SELL line gets an id (1, 2, 3, ...) in the order it arrives, including rejected ones. CANCEL and MODIFY lines do not get an id.
 
-Output: messages for invalid input and failed cancels (in input order), then every trade, then the remaining book. Bids are printed from the highest price, asks from the lowest, and at the same price in arrival order.
+- **IOC / FOK** is an optional fourth word on a BUY/SELL line. IOC trades as much as it can up to its limit and drops the rest. FOK trades its full quantity immediately or not at all; a FOK that cannot be filled prints `FOK killed: #id` and makes no trades. Neither ever rests in the book.
+- **MODIFY** sets a resting order's new remaining quantity and price. With the same price and a lower or equal quantity, the order keeps its place in the queue. A higher quantity or a new price removes the order and enters it again like a new incoming order with the same id: it may trade immediately, and any leftover goes to the back of the queue at its price. If the id is not resting (never existed, already filled, cancelled, or an IOC/FOK/market order), it prints `Modify failed: #id not found`.
+
+**Reading and malformed lines.** Input is read one line at a time. A trailing `\r` is stripped (so Windows CRLF files work), words are split on spaces and tabs, and blank lines are skipped. Each line is checked on its own: a malformed line is reported and reading continues with the next line.
+
+- BUY/SELL lines (any line not starting with CANCEL or MODIFY): a wrong number of words, a quantity that is not a positive integer, an unknown side or a fourth word other than IOC/FOK prints `Invalid order`; a bad price prints `Invalid price`. The line still uses up an id.
+- CANCEL lines: a wrong number of words or a non-integer id prints `Invalid order`.
+- MODIFY lines: a wrong number of words, a non-integer id, a quantity that is not positive or a price of `MKT` prints `Invalid order`; a bad price prints `Invalid price`.
+
+Output: messages for invalid input, failed cancels, failed modifies and killed FOK orders (in input order), then every trade, then the remaining book. Bids are printed from the highest price, asks from the lowest, and at the same price in arrival order.
 
 Example input:
 
@@ -103,6 +116,36 @@ ASKS:
 
 Order #5 buys all 50 from #1 and rests with 10. The market sell #6 then sweeps three price levels: 10 @ 101.00, 40 @ 100.00 and 20 @ 99.00. `CANCEL 3` removes the last ask, and #9 never existed.
 
+A second example with IOC, FOK and MODIFY:
+
+```
+SELL 50 101.00
+SELL 30 102.00
+BUY 100 102.00 FOK
+BUY 60 102.00 IOC
+BUY 20 100.00
+BUY 10 100.00
+MODIFY 5 25 100.00
+MODIFY 2 15 100.00
+MODIFY 4 10 100.00
+```
+
+Output:
+
+```
+FOK killed: #3
+Modify failed: #4 not found
+TRADE buy #4 sell #1 50 @ 101.00
+TRADE buy #4 sell #2 10 @ 102.00
+TRADE buy #6 sell #2 10 @ 100.00
+TRADE buy #5 sell #2 5 @ 100.00
+BIDS:
+#5 BUY 20 @ 100.00
+ASKS:
+```
+
+The FOK buy #3 needs 100 but only 80 are offered up to 102.00, so it is killed without trading. The IOC buy #4 takes 50 @ 101.00 and 10 @ 102.00 and does not rest. Raising #5 from 20 to 25 moves it behind #6. Moving #2's price to 100.00 re-enters it as a sell of 15, which trades with #6 first (now ahead in the queue) and then with #5. #4 never rested, so its modify fails.
+
 ## Design
 
 **Price levels: one array slot per price.** Prices are integer ticks in a bounded range (1 to 1,000,000), so each side of the book is a `vector<Level>` where the index *is* the price: the orders at 100.50 live in slot 10050. A `Level` is just two node indices, `{head, tail}` (8 bytes), into the order pool described below. Finding any price level is one step, O(1). The engine keeps `best_bid` (highest bid with orders) and `best_ask` (lowest ask with orders), plus a count of resting orders per side. When the best level empties, the best moves to the next non-empty level, skipping empty slots; if the count is 0, it is set to "none" without scanning. An earlier version used `std::map` (a sorted tree, O(log P) per lookup, with `greater<>` for bids); see Finding 4 for the measured difference.
@@ -119,9 +162,19 @@ Order #5 buys all 50 from #1 and rests with 10. The market sell #6 then sweeps t
 
 **Trades happen at the resting order's price.** The resting order was in the book first and publicly stated its price. The incoming order accepted at least that price, so the price improvement goes to the incoming order.
 
-**No output inside matching.** Messages for invalid lines and failed cancels are recorded as small {type, id} records during matching and printed afterwards, in input order. Writing to `cout` inside the matching loop caused rare long stalls (Finding 5).
+**No output inside matching.** Messages for invalid lines, failed cancels, failed modifies and killed FOK orders are recorded as small {type, id} records during matching and printed afterwards, in input order. Writing to `cout` inside the matching loop caused rare long stalls (Finding 5).
 
 **Market orders** get the price `LLONG_MAX` (buy) or `0` (sell), so the normal price check never stops them; any leftover is dropped instead of resting. These values are only compared, never used as array indexes.
+
+**IOC and FOK.** The time-in-force is stored with the order as one `char` (0 = rest, 1 = IOC, 2 = FOK). An IOC runs the normal matching loop with its limit price; afterwards the leftover is dropped, through the same check that drops a market order's leftover. This lets a trader take what is available now without leaving an order behind in the book. A FOK must fill completely or not at all, so before any trade the engine counts the quantity available to it. Counting first means a killed FOK changes nothing, so there is nothing to undo. IOC and FOK can be combined with `MKT`.
+
+**The FOK counting stop rule.** The count starts at the best opposite price and walks toward the FOK's limit, adding up resting quantities in queue order. It stops as soon as one of three things happens: the total reaches the FOK's quantity (fillable), the next price is past the limit (not fillable), or every resting order on that side has been counted (not fillable). The third rule matters for thin books and market FOKs: without it, a FOK that cannot be filled would keep walking empty price slots all the way to the end of the 1,000,000-slot array.
+
+**MODIFY.** `loc[id]` finds the resting order in one step, as for a cancel. If the price is the same and the new quantity is lower or equal, only the quantity field changes, so the order keeps its place in the queue. Otherwise the order is unlinked from its level (moving the best price if that level empties, as a cancel does), its node is freed, and it is passed to the normal order-processing code as a new limit order with the same id. It may trade immediately, and any leftover rests at the back of the queue at its price. Because the node is freed before the order re-enters, a modify never needs an extra pool slot, so the pool stays sized to the number of valid orders.
+
+**Why raising the quantity or changing the price loses priority.** Time priority rewards orders that committed first. If an order could raise its quantity in place, a trader could rest 1 share early to hold the front of the queue and later raise it to 10,000, jumping ahead of everyone who committed larger size in the meantime. A new price is a different queue altogether, where every order already there arrived first. Lowering the quantity only gives up part of the order's own claim, so it is allowed in place. This follows the usual exchange rule: a modify that could disadvantage other orders is treated as a cancel plus a new order.
+
+**Trades are reserved for the worst case.** Every trade completes either the incoming order or a resting one. Each valid order and each valid MODIFY line enters the matching code at most once as an incoming order and rests at most once, so there are at most 2 × (valid orders + valid modifies) trades. The trades vector is reserved to that size before matching, so it never reallocates inside the timed loop (see Finding 1).
 
 ## Testing
 
@@ -136,10 +189,10 @@ Both scripts also run automatically on every push: GitHub Actions builds the pro
 
 On Windows, `run_tests.ps1` and `stress.ps1` are an alternative that compiles with g++ directly and runs the same tests.
 
-1. **Fixed tests.** 10 hand-written inputs in `tests\` (exact fills, partial fills, multi-level sweeps, market orders on an empty book, cancels of resting, filled and unknown orders, invalid and out-of-range input), each with a verified `.expected` output. `run_tests.py` compares them automatically.
-2. **Brute-force reference engine (`brute.cpp`).** Same input and output format, but the simplest possible method: one vector of all resting orders, scanned in full for every incoming order and cancel. Time priority comes from the smallest id at the same price, since ids increase with arrival. It shares no matching or cancel code with `main.cpp`; otherwise both would share the same bugs.
-3. **Random stress test.** `gen.cpp` produces seeded random inputs: prices in a narrow range (99.00 to 101.00) so orders cross and tie often, about 10% of orders are market orders, about 18% cancels (half targeting recent orders so they usually succeed), and about 5% invalid lines. `stress.py` runs 1000 seeds of 300 lines each through both engines and stops at the first difference, saving the failing input.
-4. **Checking the stress test can fail.** I planted a bug in the brute-force engine (newest order wins ties instead of oldest) and confirmed the stress test reported a mismatch.
+1. **Fixed tests.** 31 hand-written inputs in `tests\`, each with a verified `.expected` output: exact fills, partial fills, multi-level sweeps, market orders on an empty book, cancels of resting, filled and unknown orders, invalid and out-of-range input, malformed lines, CRLF line endings and blank lines, IOC and FOK orders (partial fill, no trade, killed, filled across two levels, market FOK, sell side, cancelling an IOC), bad time-in-force words, and MODIFY (lower quantity keeps its place, higher quantity or new price loses it, crossing and fully filling, emptying the best level, unknown ids, malformed lines, modify then cancel). `run_tests.py` compares them automatically. `.gitattributes` marks `tests/crlf_blank.txt` as `-text`, so Git stores its CRLF bytes unchanged and the Linux CI run really tests CRLF input.
+2. **Brute-force reference engine (`brute.cpp`).** Same input and output format, but the simplest possible method: one vector of all resting orders, scanned in full for every incoming order, cancel and modify. Time priority comes from an arrival counter: every order gets the next number when it enters the book, and at the same price the smallest number wins. It used to be the smallest id, which worked while ids increased with arrival, but a modified order keeps its id and can lose its place, so its id no longer says when it joined the queue. It shares no matching, cancel or modify code with `main.cpp`; otherwise both would share the same bugs.
+3. **Random stress test.** `gen.cpp` produces seeded random inputs: prices in a narrow range (99.00 to 101.00) so orders cross and tie often, about 10% of orders are market orders, about 5% of order lines carry IOC and about 5% FOK, about 18% cancels (half targeting recent orders so they usually succeed), about 5% MODIFY lines, and about 5% invalid lines. MODIFY lines mostly target recent ids and mix lower, higher and unchanged quantities, new prices and prices likely to cross; about 10% of them are malformed. `stress.py` runs 1000 seeds of 300 lines each through both engines and stops at the first difference, saving the failing input.
+4. **Checking the stress test can fail.** I planted a bug in the brute-force engine (newest order wins ties instead of oldest) and confirmed the stress test reported a mismatch. Each new feature since then got the same check: a planted bug for that feature, which the stress test caught.
 5. **Asserts** check `parse_price` on valid, malformed, sub-tick and overflowing inputs. Both engines use the same copied parsing code, so the stress test cannot catch parsing bugs.
 6. **A bug the stress test originally missed.** The stress test first used 1-30 line inputs. After the cancel redesign, `addOrder` inserted every resting order twice. I found it when two versions of the engine disagreed on the benchmark input, then used the brute-force engine as the referee on the first 200 lines. The inputs are now 300 lines, so the book gets deep enough to exercise these paths.
 
@@ -155,7 +208,7 @@ On Windows, `run_tests.ps1` and `stress.ps1` are an alternative that compiles wi
 ### Method
 
 - The program first loads every command into memory, then times only the matching. File reading and parsing are timed separately.
-- Each order and each cancel is timed individually with `std::chrono::steady_clock` to get latency percentiles.
+- Each order, cancel and modify is timed individually with `std::chrono::steady_clock` to get latency percentiles. Modify percentiles are printed only when the input has MODIFY lines; the benchmark inputs have none.
 - Every result is the median of 5 runs. Before/after comparisons are measured in the same session.
 - The Windows clock ticks about every 100 ns, so latencies are rounded to 0.1 µs.
 - Timings are printed to stderr, so the test outputs are unaffected.
@@ -163,17 +216,19 @@ On Windows, `run_tests.ps1` and `stress.ps1` are an alternative that compiles wi
 
 ### Results
 
-**Normal workload:** 1,000,000 lines (820,416 orders, the rest cancels), generated with an earlier version of `gen.cpp` (uniformly random cancel ids), seed 1. 50,474 order lines (25,082 "Invalid order" + 25,392 "Invalid price", about 5%) are rejected, leaving 769,942 valid orders; orders/sec counts all 820,416 order lines, including the rejected ones. Current version:
+**Normal workload:** 1,000,000 lines (820,416 orders, the rest cancels), generated with an earlier version of `gen.cpp` (uniformly random cancel ids), seed 1. 50,474 order lines (25,082 "Invalid order" + 25,392 "Invalid price", about 5%) are rejected, leaving 769,942 valid orders; orders/sec counts all 820,416 order lines, including the rejected ones. Current version (with IOC, FOK and MODIFY), measured Dec 3 in the same session as Finding 8:
 
 | Measure | Value |
 |---|---|
-| Load (read and parse) | 0.336 s |
-| Matching | 0.154 s |
-| Throughput | ~5.34M orders/sec (~6.5M ops/sec) |
+| Load (read and parse) | 0.216 s |
+| Matching | 0.152 s |
+| Throughput | ~5.42M orders/sec (~6.6M ops/sec) |
 | Order P50 / P99 / P99.9 latency | 0.1 / 0.3 / 0.6 µs |
-| Cancel P50 / P99 / P99.9 latency | 0.1 / 0.5 / 0.7 µs |
+| Cancel P50 / P99 / P99.9 latency | 0.1 / 0.5 / 1.0 µs |
 
-**Deep-book workload** (`gen_deep.cpp` seed 1, described in Finding 2): matching 0.037 s, cancel P50 / P99 / P99.9 latency 0.2 / 0.5 / 0.7 µs.
+**Deep-book workload** (`gen_deep.cpp` seed 1, described in Finding 2): matching 0.030 s, cancel P50 / P99 / P99.9 latency 0.1 / 0.5 / 0.9 µs.
+
+Load time is lower than in Finding 7 (0.336 s) because input is now read line by line (see Finding 8). Cancel P99.9 on the normal workload is 1.0 µs here against 0.7 µs in Finding 7, but the build without the new order types also measured 1.0 µs in this session, so this is drift between days, not a regression.
 
 Max latency is not listed because it varies widely between runs (see `benchmarks.md`).
 
@@ -252,6 +307,25 @@ The largest change is the deep-book order P99.9 (45.5 → 0.7 µs). There, the f
 
 The deep book gains most because all 100,000 orders are inserted and then all are cancelled, so it exercises the map more than the normal workload does. Together, Findings 6 and 7 made matching ~1.70x faster on the normal workload (0.261 → 0.154 s) and ~3.08x faster on the deep book (0.115 → 0.037 s).
 
+**Finding 8: IOC, FOK and MODIFY cost almost nothing on the existing paths, once a struct stopped growing.** Before adding the new order types, input reading changed from `cin >>` tokens to whole lines (`getline`, then splitting on spaces and tabs). That cut load time from 0.317 s to 0.212 s on the normal workload with matching unchanged, and removed a quirk where one non-numeric token stopped reading the rest of the input. `ob_before_orders.exe` is that line-by-line build, before IOC, FOK and MODIFY. It was run against `build\ob.exe` (the current version) interleaved in one session, 5 rounds on the normal workload, then 5 on the deep book; both gave byte-identical output on both inputs (`fc`: no differences encountered). Neither input contains IOC, FOK or MODIFY lines, so this measures what the new features cost the existing order and cancel paths, not the speed of the new commands themselves.
+
+| Measure | Before new order types | Current | Change |
+|---|---|---|---|
+| Load, normal workload | 0.213 s | 0.216 s | unchanged |
+| Matching, normal workload | 0.150 s | 0.152 s | ~1% slower (within noise) |
+| Throughput | ~5.46M orders/sec (~6.66M ops/sec) | ~5.42M orders/sec (~6.60M ops/sec) | |
+| Order P50 / P99 / P99.9 | 0.1 / 0.3 / 0.6 µs | 0.1 / 0.3 / 0.6 µs | |
+| Cancel P50 / P99 / P99.9 | 0.1 / 0.5 / 1.0 µs | 0.1 / 0.5 / 1.0 µs | |
+| Load, deep book | 0.036 s | 0.036 s | unchanged |
+| Matching, deep book | 0.032 s | 0.030 s | within noise |
+| Throughput, deep book | ~3.10M orders/sec (~6.20M ops/sec) | ~3.28M orders/sec (~6.57M ops/sec) | |
+| Deep order P50 / P99 / P99.9 | 0.1 / 0.1 / 0.3 µs | 0.1 / 0.1 / 0.3 µs | |
+| Deep cancel P50 / P99 / P99.9 | 0.1 / 0.5 / 0.8 µs | 0.1 / 0.5 / 0.9 µs | |
+
+Individual matching times overlapped: 0.1463-0.1611 s before and 0.1459-0.1564 s after on the normal workload, 0.0310-0.0361 s and 0.0295-0.0319 s on the deep book. When each change was measured on its own, IOC/FOK made matching ~3% slower (0.1508 → 0.1553 s) and MODIFY was within noise (0.1530 vs 0.1518 s). In this session the total difference is about 1%, smaller than the run-to-run spread, so the IOC/FOK cost is at the edge of what these runs can detect.
+
+**The padding lesson.** The first IOC/FOK version stored the time-in-force as an `int` in `Command`, the record each input line is loaded into. That grew `Command` from 40 to 48 bytes, and matching on the normal workload became about 5% slower. `Command` has 3 unused padding bytes after its `bool is_market`, so storing the time-in-force as a `char` there brought it back to 40 bytes, and the slowdown fell to about 3%. The matching loop reads every `Command` in order, so the likely reason is simply that a 20% larger record means 20% more memory to read (about 8 MB more for 1M lines). The lesson: check `sizeof` when adding a field to a struct on the hot path, and use existing padding before adding new bytes.
+
 **Lessons from measurement bugs.** Two bugs affected earlier numbers and are corrected above. (1) Cancel percentiles were indexed with the order count instead of the cancel count, so they read unwritten memory and showed 0 µs. (2) The duplicate-insertion bug in Testing item 6 made one version's P99.9 look like 6.3 µs; with the bug fixed it is 2.3 µs. Both were found by distrusting numbers that looked too good or unexplained, and checking them against the reference engine.
 
 ## Limitations and next steps
@@ -260,6 +334,9 @@ The deep book gains most because all 100,000 orders are inserted and then all ar
 - Prices are limited to 0.01-10,000.00, because each side is an array of 1,000,001 levels (8 MB per side). Moving the best price past empty levels costs one step per empty level, which is cheap here but would hurt with sparse, wide books.
 - Clock resolution is about 100 ns, so sub-microsecond latencies are approximate.
 - All trades are kept in memory and printed at the end. A real engine would stream them out.
+- A FOK order counts the available quantity before trading, walking one price slot at a time from the best opposite price toward its limit, including empty slots, and visiting every resting order on the way. On a wide or sparse book this costs O(price levels + orders) per FOK, even for a FOK that is then killed.
 - Capacity is reserved from the known input size: the trades vector, the node pool (one slot per valid order) and `loc` (one entry per order id). A live system would pre-allocate for expected peak load at startup. `loc` also grows by 4 bytes for every id ever assigned, resting or not, so a long-running system would need to reuse ids or map them into a bounded range.
-- Known quirks: a token that fails to parse as a number (a non-numeric or too-large quantity, or `CANCEL abc`) stops reading the rest of the input; state is global rather than in a class.
-- Next: a bitmap to skip empty price levels quickly; a cycle-counter timer for sub-100 ns resolution; modify and IOC orders; split into a class and headers with CMake.
+- Few generated MODIFYs hit a resting order: in one sample, only about 21% of valid MODIFY lines targeted an order still in the book, and the rest took the "Modify failed" path. The stress test therefore exercises the keep-place and re-entry paths less than the line mix suggests; the fixed tests cover each of them directly.
+- The benchmark inputs contain no IOC, FOK or MODIFY lines, so the latency of those commands has not been measured.
+- Known quirk: state is global rather than in a class.
+- Next: a bitmap to skip empty price levels quickly (it would also speed up the FOK count); a cycle-counter timer for sub-100 ns resolution; a benchmark workload with IOC, FOK and MODIFY lines; split into a class and headers with CMake.
