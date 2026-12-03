@@ -204,6 +204,98 @@ bool validate_order(const string &side_str,int quantity){
     }
     return true;
 }
+bool parse_int(const string &s,int &value){
+    value=0;
+    int n=s.size();
+    int i=0;
+    bool neg=false;
+    if(i<n and (s[i]=='+' or s[i]=='-')){
+        neg=(s[i]=='-');
+        i++;
+    }
+    if(i==n){
+        return false;
+    }
+    long long v=0;
+    for(;i<n;i++){
+        if(!isdigit((unsigned char)s[i])){
+            return false;
+        }
+        v=v*10+(s[i]-'0');
+        if(v>(long long)INT_MAX+1){
+            return false;
+        }
+    }
+    if(neg){
+        v=-v;
+    }
+    if(v>INT_MAX){
+        return false;
+    }
+    value=(int)v;
+    return true;
+}
+void split_words(const string &line,vector<string> &words){
+    words.clear();
+    int n=line.size();
+    int i=0;
+    while(i<n){
+        while(i<n and (line[i]==' ' or line[i]=='\t')){
+            i++;
+        }
+        int j=i;
+        while(j<n and line[j]!=' ' and line[j]!='\t'){
+            j++;
+        }
+        if(j>i){
+            words.emplace_back(line,i,j-i);
+        }
+        i=j;
+    }
+}
+int parse_line(string &line,vector<string> &words,Order &o,bool &is_market,int &cancel_id){
+    if(!line.empty() and line.back()=='\r'){
+        line.pop_back();
+    }
+    split_words(line,words);
+    if(words.empty()){
+        return -1;
+    }
+    if(words[0]=="CANCEL"){
+        if(words.size()!=2 or !parse_int(words[1],cancel_id)){
+            return 4;
+        }
+        return 1;
+    }
+    int quantity=0;
+    if(words.size()!=3 or !parse_int(words[1],quantity)){
+        return 2;
+    }
+    if(!validate_order(words[0],quantity)){
+        return 2;
+    }
+    if(!parse_price(words[2],o.price)){
+        return 3;
+    }
+    is_market=false;
+    if(words[2]=="MKT"){
+        if(words[0]=="SELL"){
+            o.price=0;
+        }
+        else{
+            o.price=LLONG_MAX;
+        }
+        is_market=true;
+    }
+    o.quantity=quantity;
+    if(words[0]=="BUY"){
+        o.side=Side::Buy;
+    }
+    else{
+        o.side=Side::Sell;
+    }
+    return 0;
+}
 void addOrder(const Order &o){
     int i=alloc_node(o);
     if(o.side==Side::Buy){
@@ -410,52 +502,35 @@ int main(){
     assert(!parse_price("-5.00",p));
     assert(!parse_price("99999999999999999999",p));
 
-    string cmd;
+    string line;
+    vector<string>words;
     int id_assign=1;
     commands.reserve(1000000);
     auto start1=chrono::steady_clock::now();
-    while(cin>>cmd){
-        if(cmd=="CANCEL"){
-            int id;
-            cin>>id;
-            commands.push_back({1,Order{},false,id});
-            //cancelOrder(id);
+    while(getline(cin,line)){
+        Order o{};
+        bool is_market=false;
+        int cancel_id=0;
+        int r=parse_line(line,words,o,is_market,cancel_id);
+        if(r==-1){
             continue;
         }
-        string price_str;
-        int quantity;
-        cin>>quantity>>price_str;
-        string side_str=cmd;
-        Order o;
+        if(r==1){
+            commands.push_back({1,Order{},false,cancel_id});
+            continue;
+        }
+        if(r==4){
+            commands.push_back({2,Order{},false,0});
+            continue;
+        }
         o.id=id_assign;
         id_assign++;
-        // assigning id to every order even if it is not valid  
-        if(!validate_order(side_str,quantity)){
-            commands.push_back({2,Order{},false,0});
-            //cout<<"Invalid order\n";
-            continue;
+        if(r==0){
+            commands.push_back({0,o,is_market,0});
         }
-        if(!parse_price(price_str,o.price)){
-            commands.push_back({3,Order{},false,0});
-            //cout<<"Invalid price\n";
-            continue;
+        else{
+            commands.push_back({r,Order{},false,0});
         }
-        bool is_market=false;
-        if(price_str=="MKT"){
-            if(side_str=="SELL"){
-                o.price=0;
-            }
-            else o.price=LLONG_MAX;
-            is_market=true;
-        }
-        o.quantity=quantity;
-        if(side_str=="BUY"){
-            o.side=Side::Buy;
-        }
-        else if(side_str=="SELL"){
-            o.side=Side::Sell;
-        }
-        commands.push_back({0,o,is_market,0});
     }
     auto end1=chrono::steady_clock::now();
     vector<long long>lat,lat_cancel;

@@ -1,0 +1,6 @@
+TRADE buy #3 sell #1 15 @ 101.00
+TRADE buy #2 sell #4 5 @ 100.00
+BIDS:
+#2 BUY 5 @ 100.00
+ASKS:
+#1 SELL 5 @ 101.00
