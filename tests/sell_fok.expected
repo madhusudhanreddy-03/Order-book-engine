@@ -1,0 +1,7 @@
+FOK killed: #4
+TRADE buy #1 sell #5 5 @ 100.00
+TRADE buy #2 sell #5 3 @ 99.00
+BIDS:
+#2 BUY 2 @ 99.00
+#3 BUY 5 @ 98.00
+ASKS:

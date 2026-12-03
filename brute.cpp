@@ -169,7 +169,7 @@ void split_words(const string &line,vector<string> &words){
         i=j;
     }
 }
-int parse_line(string &line,vector<string> &words,Order &o,bool &is_market,int &cancel_id){
+int parse_line(string &line,vector<string> &words,Order &o,bool &is_market,int &tif,int &cancel_id){
     if(!line.empty() and line.back()=='\r'){
         line.pop_back();
     }
@@ -184,8 +184,20 @@ int parse_line(string &line,vector<string> &words,Order &o,bool &is_market,int &
         return 1;
     }
     int quantity=0;
-    if(words.size()!=3 or !parse_int(words[1],quantity)){
+    if((words.size()!=3 and words.size()!=4) or !parse_int(words[1],quantity)){
         return 2;
+    }
+    tif=0;
+    if(words.size()==4){
+        if(words[3]=="IOC"){
+            tif=1;
+        }
+        else if(words[3]=="FOK"){
+            tif=2;
+        }
+        else{
+            return 2;
+        }
     }
     if(!validate_order(words[0],quantity)){
         return 2;
@@ -251,7 +263,25 @@ int findBest(const Order &o){
 // keep trading with the best order on the other side until o is filled or prices stop crossing.
 // trade always happens at the price of the order which was already waiting.
 // market orders already come with price LLONG_MAX (buy) or 0 (sell) from main, so the price check never stops them.
-void processOrder(Order o,bool is_market){
+void processOrder(Order o,bool is_market,int tif){
+    if(tif==2){
+        long long avail=0;
+        for(auto &b:book){
+            if(b.side==o.side){
+                continue;
+            }
+            if(o.side==Side::Buy and b.price<=o.price){
+                avail+=b.quantity;
+            }
+            if(o.side==Side::Sell and b.price>=o.price){
+                avail+=b.quantity;
+            }
+        }
+        if(avail<o.quantity){
+            cout<<"FOK killed: #"<<o.id<<'\n';
+            return;
+        }
+    }
     while(o.quantity>0){
         int best=findBest(o);
         if(best==-1){
@@ -277,7 +307,7 @@ void processOrder(Order o,bool is_market){
         }
     }
     // only limit orders wait in the book, whatever is left of a market order is dropped
-    if(o.quantity>0 and !is_market){
+    if(o.quantity>0 and !is_market and tif==0){
         book.push_back(o);
     }
 }
@@ -345,8 +375,9 @@ int main(){
     while(getline(cin,line)){
         Order o{};
         bool is_market=false;
+        int tif=0;
         int cancel_id=0;
-        int r=parse_line(line,words,o,is_market,cancel_id);
+        int r=parse_line(line,words,o,is_market,tif,cancel_id);
         if(r==-1){
             continue;
         }
@@ -367,7 +398,7 @@ int main(){
             cout<<"Invalid price\n";
         }
         else{
-            processOrder(o,is_market);
+            processOrder(o,is_market,tif);
         }
     }
     printTrades();

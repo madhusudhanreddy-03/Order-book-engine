@@ -107,12 +107,13 @@ struct Command{
     int type;        // 0 = order, 1 = cancel, 2 = invalid order, 3 = invalid price
     Order o;         // used when type is 0
     bool is_market;  // used when type is 0
+    char tif;
     int cancel_id;   // used when type is 1
 };
 vector<Command>commands;
 struct Msg{
-    int type;   // 1 = cancel failed, 2 = invalid order, 3 = invalid price
-    int id;     // used when type is 1
+    int type;   // 1 = cancel failed, 2 = invalid order, 3 = invalid price, 4 = FOK killed
+    int id;     // used when type is 1 or 4
 };
 vector<Msg>msgs;
 string formatPrice(long long price){
@@ -253,7 +254,7 @@ void split_words(const string &line,vector<string> &words){
         i=j;
     }
 }
-int parse_line(string &line,vector<string> &words,Order &o,bool &is_market,int &cancel_id){
+int parse_line(string &line,vector<string> &words,Order &o,bool &is_market,int &tif,int &cancel_id){
     if(!line.empty() and line.back()=='\r'){
         line.pop_back();
     }
@@ -268,8 +269,20 @@ int parse_line(string &line,vector<string> &words,Order &o,bool &is_market,int &
         return 1;
     }
     int quantity=0;
-    if(words.size()!=3 or !parse_int(words[1],quantity)){
+    if((words.size()!=3 and words.size()!=4) or !parse_int(words[1],quantity)){
         return 2;
+    }
+    tif=0;
+    if(words.size()==4){
+        if(words[3]=="IOC"){
+            tif=1;
+        }
+        else if(words[3]=="FOK"){
+            tif=2;
+        }
+        else{
+            return 2;
+        }
     }
     if(!validate_order(words[0],quantity)){
         return 2;
@@ -315,7 +328,38 @@ void addOrder(const Order &o){
     loc[o.id]=i;
 }
 // Every trade happens at the price of the order already present in the book. For market orders, we use LLONG_MAX (BUY) or 0 (SELL) so they can match at any available price. If some quantity is still left, we add it to the book only for limit orders.
-void processOrder(Order o,bool is_market){
+bool fok_fillable(const Order &o){
+    long long need=o.quantity;
+    long long got=0;
+    int seen=0;
+    if(o.side==Side::Buy){
+        for(long long p=best_ask;p<=max_ticks and p<=o.price and seen<count_ask;p++){
+            for(int j=asks[p].head;j!=-1;j=pool[j].next){
+                got+=pool[j].o.quantity;
+                seen++;
+                if(got>=need){
+                    return true;
+                }
+            }
+        }
+    }
+    else{
+        for(long long p=best_bid;p>=1 and p>=o.price and seen<count_bid;p--){
+            for(int j=bids[p].head;j!=-1;j=pool[j].next){
+                got+=pool[j].o.quantity;
+                seen++;
+                if(got>=need){
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+bool processOrder(Order o,bool is_market,int tif){
+    if(tif==2 and !fok_fillable(o)){
+        return false;
+    }
     if(o.side==Side::Buy){
         while(count_ask>0){
             auto price=best_ask;
@@ -401,10 +445,10 @@ void processOrder(Order o,bool is_market){
             }
         }
     }
-    if(o.quantity>0 and !is_market){
+    if(o.quantity>0 and !is_market and tif==0){
         addOrder(o);
     }
-    return;
+    return true;
 }
 bool cancelOrder(int id){
     if(id<=0 or id>=(int)loc.size() or loc[id]==-1)
@@ -510,33 +554,33 @@ int main(){
     while(getline(cin,line)){
         Order o{};
         bool is_market=false;
+        int tif=0;
         int cancel_id=0;
-        int r=parse_line(line,words,o,is_market,cancel_id);
+        int r=parse_line(line,words,o,is_market,tif,cancel_id);
         if(r==-1){
             continue;
         }
         if(r==1){
-            commands.push_back({1,Order{},false,cancel_id});
+            commands.push_back({1,Order{},false,0,cancel_id});
             continue;
         }
         if(r==4){
-            commands.push_back({2,Order{},false,0});
+            commands.push_back({2,Order{},false,0,0});
             continue;
         }
         o.id=id_assign;
         id_assign++;
         if(r==0){
-            commands.push_back({0,o,is_market,0});
+            commands.push_back({0,o,is_market,(char)tif,0});
         }
         else{
-            commands.push_back({r,Order{},false,0});
+            commands.push_back({r,Order{},false,0,0});
         }
     }
     auto end1=chrono::steady_clock::now();
     vector<long long>lat,lat_cancel;
     lat.reserve(commands.size());
     lat_cancel.reserve(commands.size());
-    Trades.reserve(commands.size());
     loc.assign(id_assign,-1);
     msgs.reserve(commands.size());
     int order_cnt=0;
@@ -544,12 +588,15 @@ int main(){
         if(c.type==0)
         order_cnt++;
     }
+    Trades.reserve(2*(size_t)order_cnt);
     pool.resize(order_cnt);
     auto start2=chrono::steady_clock::now();
     for(auto &c:commands){
         if(c.type==0){
             auto t1=chrono::steady_clock::now();
-            processOrder(c.o,c.is_market);
+            if(!processOrder(c.o,c.is_market,c.tif)){
+                msgs.push_back({4,c.o.id});
+            }
             auto t2=chrono::steady_clock::now();
             lat.push_back(chrono::duration_cast<chrono::nanoseconds>(t2-t1).count());
         }
@@ -577,8 +624,11 @@ int main(){
         else if(m.type==2){
             cout<<"Invalid order\n";
         }
-        else{
+        else if(m.type==3){
             cout<<"Invalid price\n";
+        }
+        else{
+            cout<<"FOK killed: #"<<m.id<<'\n';
         }
     }
     sort(lat.begin(),lat.end());

@@ -17,6 +17,17 @@ vector<string>bad_prices={
     "abc","10a.00","-5.00","0.00","100.555","1..5","."
 };
 
+string tif_suffix(mt19937 &rng){
+    int t=rng()%100;
+    if(t<5){
+        return " IOC";
+    }
+    if(t<10){
+        return " FOK";
+    }
+    return "";
+}
+
 int main(int argc,char* argv[]){
     if(argc<2){
         cerr<<"Usage: .\\gen.exe <seed>\n";
@@ -60,12 +71,12 @@ int main(int argc,char* argv[]){
             // Sometimes generate zero quantity, otherwise use an invalid price
             if(rng()%2==0){
                 int price=9900+rng()%201;
-                cout<<side<<" 0 "<<formatPrice(price)<<'\n';
+                cout<<side<<" 0 "<<formatPrice(price)<<tif_suffix(rng)<<'\n';
             }
             else{
                 int quantity=1+rng()%50;
                 string price=bad_prices[rng()%bad_prices.size()];
-                cout<<side<<" "<<quantity<<" "<<price<<'\n';
+                cout<<side<<" "<<quantity<<" "<<price<<tif_suffix(rng)<<'\n';
             }
             // Invalid orders also consume an ID
             order_count++;
@@ -81,12 +92,12 @@ int main(int argc,char* argv[]){
             int quantity=1+rng()%50;
             // Generate a market order with around 10% probability
             if(rng()%100<10){
-                cout<<side<<" "<<quantity<<" MKT\n";
+                cout<<side<<" "<<quantity<<" MKT"<<tif_suffix(rng)<<'\n';
             }
             else{
                 // Keep prices close so that orders have a good chance of matching
                 long long price=9900+rng()%201;
-                cout<<side<<" "<<quantity<<" "<<formatPrice(price)<<'\n';
+                cout<<side<<" "<<quantity<<" "<<formatPrice(price)<<tif_suffix(rng)<<'\n';
             }
             order_count++;
         }
