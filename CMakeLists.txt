@@ -15,7 +15,7 @@ foreach(config DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
 endforeach()
 
 set(PROGRAMS
-    ob:main.cpp
+    ob:main.cpp:orderbook.cpp
     brute:brute.cpp
     gen:gen.cpp
     gen_deep:gen_deep.cpp
@@ -23,9 +23,8 @@ set(PROGRAMS
 
 foreach(entry IN LISTS PROGRAMS)
     string(REPLACE ":" ";" parts "${entry}")
-    list(GET parts 0 name)
-    list(GET parts 1 source)
-    add_executable(${name} ${source})
+    list(POP_FRONT parts name)
+    add_executable(${name} ${parts})
     target_compile_options(${name} PRIVATE -O2 -Wall)
     # Put executables directly in the build folder. The generator expression
     # stops multi-config generators from adding a per-config subfolder.
