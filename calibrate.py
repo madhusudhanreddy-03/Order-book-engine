@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import csv
 import json
+import math
 import re
 import statistics
 import sys
@@ -18,6 +19,7 @@ PLACE_MIN = -10
 PLACE_MAX = 50
 SIZE_BUCKETS = [(1, 9), (10, 49), (50, 99), (100, 199), (200, 499), (500, 999), (1000, 4999), (5000, None)]
 LIFE_EDGES = [0.0] + [10 ** (k / 2) for k in range(-10, 9)] + [None]
+LIFE_BINS_PER_DECADE = 20
 
 
 class Book(convert_lobster.BookShape):
@@ -202,9 +204,10 @@ def life_hist(lives):
 
 def calibrate(path):
     m = NAME.match(path.name)
-    ticker, date = m.group(1), m.group(2)
-    origin = int(m.group(3)) / 1000
-    end = int(m.group(4)) / 1000
+    return measure(path, m.group(1), m.group(2), int(m.group(3)) / 1000, int(m.group(4)) / 1000)
+
+
+def measure(path, ticker, date, origin, end):
     windows = {"all": Window(origin, end), "after_warmup": Window(origin + WARMUP, end)}
     book = Book()
     orders = {}
@@ -316,7 +319,8 @@ def calibrate(path):
         }
 
     a, b = pick(every), pick(after)
-    return {
+    raw = {"new_sizes": new_sizes, "aggressor": aggressor, "lives": lives}
+    return raw, {
         "ticker": ticker,
         "date": date,
         "source": path.name,
@@ -358,6 +362,35 @@ def calibrate(path):
     }
 
 
+def hist_line(name, pairs):
+    return f"{name} {len(pairs)} " + " ".join(f"{v} {w}" for v, w in pairs)
+
+
+def life_pairs(lives):
+    c = Counter(math.floor(math.log10(x) * LIFE_BINS_PER_DECADE) if x > 0 else None for x in lives)
+    pairs = []
+    if None in c:
+        pairs.append(("0", c.pop(None)))
+    for k in sorted(c):
+        pairs.append((f"{10 ** ((k + 0.5) / LIFE_BINS_PER_DECADE):.6g}", c[k]))
+    return pairs
+
+
+def params_text(r, raw):
+    window = r["window_seconds"]
+    h = r["placement"]["histogram"]
+    place = [(d, c) for d, c in zip(range(h["min"], h["max"] + 1), h["counts"]) if c]
+    lines = [
+        f"new_rate {r['events']['new_limit']['count'] / window:.6f}",
+        f"aggressive_rate {len(raw['aggressor']) / window:.6f}",
+        hist_line("placement", place),
+        hist_line("new_size", sorted(Counter(raw["new_sizes"]).items())),
+        hist_line("aggressive_size", sorted(Counter(raw["aggressor"]).items())),
+        hist_line("cancel_life", life_pairs(raw["lives"])),
+    ]
+    return "\n".join(lines) + "\n"
+
+
 def fmt_num(v, nd=2):
     if v is None:
         return "-"
@@ -389,10 +422,13 @@ def main():
     res = []
     for path in files:
         print(f"{path.name} ...", flush=True)
-        r = calibrate(path)
+        raw, r = calibrate(path)
         out = OUT_DIR / f"{r['ticker']}.json"
         out.write_text(json.dumps(r, indent=1))
         print(f"  wrote {out.relative_to(ROOT)}")
+        par = OUT_DIR / f"{r['ticker']}.params"
+        par.write_text(params_text(r, raw))
+        print(f"  wrote {par.relative_to(ROOT)}")
         res.append(r)
     print()
 

@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""validate.py <TICKER> <seeds>: compare the simulator with the real data.
+
+Runs build/sim with data/calib/<TICKER>.params for seeds 1..N over 3600
+simulated seconds, measures every <prefix>_message.csv with the same code
+calibrate.py uses on the real LOBSTER file, and prints each target statistic
+for the real data next to the simulated mean +- standard error across seeds.
+Outputs go in data/sim/ (git-ignored).
+"""
+import json
+import math
+import os
+import statistics
+import subprocess
+import sys
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+import calibrate
+
+ROOT = Path(__file__).resolve().parent
+EXE = ".exe" if os.name == "nt" else ""
+SIM = ROOT / "build" / ("sim" + EXE)
+CALIB = ROOT / "data" / "calib"
+OUT = ROOT / "data" / "sim"
+SECONDS = 3600
+OPEN = 34200.0
+
+
+def per_sec(r, n):
+    return n / r["window_seconds"]
+
+
+def pick(*keys):
+    def get(r):
+        v = r
+        for k in keys:
+            v = v[k]
+        return v
+    return get
+
+
+TARGETS = [
+    ("Spread 1 tick (time share)", pick("targets", "spread", "share_1"), "pct"),
+    ("Spread 2 ticks", pick("targets", "spread", "share_2"), "pct"),
+    ("Spread 3+ ticks", pick("targets", "spread", "share_3plus"), "pct"),
+    ("Spread mean (ticks)", pick("targets", "spread", "mean_ticks"), "num"),
+    ("Mid change std 1 s (ticks)", pick("targets", "mid_change", "1s", "std_ticks"), "num"),
+    ("Mid change std 10 s (ticks)", pick("targets", "mid_change", "10s", "std_ticks"), "num"),
+    ("Mid unchanged over 1 s", pick("targets", "mid_change", "1s", "share_unchanged"), "pct"),
+    ("Mid unchanged over 10 s", pick("targets", "mid_change", "10s", "share_unchanged"), "pct"),
+    ("Best bid orders median", pick("targets", "best_depth", "bid_orders", "median"), "num"),
+    ("Best bid orders p90", pick("targets", "best_depth", "bid_orders", "p90"), "num"),
+    ("Best ask orders median", pick("targets", "best_depth", "ask_orders", "median"), "num"),
+    ("Best ask orders p90", pick("targets", "best_depth", "ask_orders", "p90"), "num"),
+    ("Best bid qty median", pick("targets", "best_depth", "bid_qty", "median"), "num"),
+    ("Best bid qty p90", pick("targets", "best_depth", "bid_qty", "p90"), "num"),
+    ("Best ask qty median", pick("targets", "best_depth", "ask_qty", "median"), "num"),
+    ("Best ask qty p90", pick("targets", "best_depth", "ask_qty", "p90"), "num"),
+    ("Queue at traded price median", pick("targets", "queue_at_trade", "median"), "num"),
+    ("Queue at traded price p90", pick("targets", "queue_at_trade", "p90"), "num"),
+]
+
+FLOW = [
+    ("New limit orders per s", lambda r: per_sec(r, r["events"]["new_limit"]["count"]), "num"),
+    ("Cancels per s", lambda r: per_sec(r, r["events"]["cancel"]["count"]), "num"),
+    ("Executions per s", lambda r: per_sec(r, r["events"]["visible_execution"]["count"]), "num"),
+    ("Aggressor size median", pick("sizes", "aggressor_estimate", "median"), "num"),
+    ("Aggressor size mean", pick("sizes", "aggressor_estimate", "mean"), "num"),
+    ("Placement: join best", pick("placement", "share_join"), "pct"),
+    ("Placement: improve best", pick("placement", "share_improve"), "pct"),
+    ("Fate: executed", pick("fates", "share_executed"), "pct"),
+    ("Cancel lifetime median (s)", pick("cancel_lifetime", "median_s"), "num"),
+]
+
+
+def fmt(v, kind):
+    if v is None:
+        return "-"
+    if kind == "pct":
+        return f"{100 * v:.2f}%"
+    if abs(v) >= 100:
+        return f"{v:,.0f}"
+    return f"{v:.3f}"
+
+
+def run_sim(params, seed):
+    prefix = OUT / f"{params.stem}_{seed}"
+    p = subprocess.run([str(SIM), str(params), str(seed), str(SECONDS), str(prefix)], capture_output=True, text=True)
+    if p.returncode != 0:
+        print(f"sim failed for seed {seed} (exit {p.returncode}):\n{p.stderr}")
+        sys.exit(1)
+    return prefix
+
+
+def measure(args):
+    prefix, ticker = args
+    return calibrate.measure(Path(f"{prefix}_message.csv"), ticker, "sim", OPEN, OPEN + SECONDS)[1]
+
+
+def table(title, rows, real, sims):
+    out = [[title, "Real", "Sim mean +- s.e.", "Sim - Real"]]
+    for label, get, kind in rows:
+        vals = [get(r) for r in sims]
+        vals = [v for v in vals if v is not None]
+        rv = get(real)
+        if not vals:
+            out.append([label, fmt(rv, kind), "-", "-"])
+            continue
+        m = statistics.fmean(vals)
+        se = statistics.stdev(vals) / math.sqrt(len(vals)) if len(vals) > 1 else 0.0
+        diff = "-" if rv is None else fmt(m - rv, kind)
+        if diff != "-" and not diff.startswith("-"):
+            diff = "+" + diff
+        out.append([label, fmt(rv, kind), f"{fmt(m, kind)} +- {fmt(se, kind)}", diff])
+    widths = [max(len(row[i]) for row in out) for i in range(len(out[0]))]
+    for i, row in enumerate(out):
+        print("  ".join(c.ljust(widths[j]) if j == 0 else c.rjust(widths[j]) for j, c in enumerate(row)))
+        if i == 0:
+            print("  ".join("-" * w for w in widths))
+
+
+def main():
+    if len(sys.argv) != 3 or not sys.argv[2].isdigit() or int(sys.argv[2]) < 1:
+        print("usage: python validate.py <TICKER> <seeds>")
+        sys.exit(1)
+    ticker = sys.argv[1]
+    seeds = int(sys.argv[2])
+    params = CALIB / f"{ticker}.params"
+    real_json = CALIB / f"{ticker}.json"
+    for f in (params, real_json):
+        if not f.is_file():
+            print(f"{f.relative_to(ROOT)} not found; run python calibrate.py first")
+            sys.exit(1)
+    if not SIM.is_file():
+        print('Build first: cmake -S . -B build -G "MinGW Makefiles" then cmake --build build')
+        sys.exit(1)
+    real = json.loads(real_json.read_text())
+    OUT.mkdir(parents=True, exist_ok=True)
+    print(f"Running {SIM.relative_to(ROOT)} for seeds 1..{seeds}, {SECONDS} s each ...", flush=True)
+    prefixes = [run_sim(params, s) for s in range(1, seeds + 1)]
+    print("Measuring the simulated message files ...", flush=True)
+    with ProcessPoolExecutor() as ex:
+        sims = list(ex.map(measure, [(p, ticker) for p in prefixes]))
+    print()
+    print(f"{ticker}: real {real['source']} vs {seeds} simulated hours (after calibrate.py's {calibrate.WARMUP:.0f} s warm-up)")
+    print()
+    table("Target statistic", TARGETS, real, sims)
+    print()
+    table("Order flow (inputs, for reference)", FLOW, real, sims)
+
+
+if __name__ == "__main__":
+    main()
