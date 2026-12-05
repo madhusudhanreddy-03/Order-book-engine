@@ -5,7 +5,7 @@ using namespace std;
 const double warmup=300.0;
 const double open_time=34200.0;
 const long long start_price=3100;
-const double safety=3.0;
+const double safety=1.5;
 const int capacity_margin=1000;
 
 struct Hist{
@@ -13,6 +13,13 @@ struct Hist{
     vector<double>cum;
 };
 struct LifeBucket{
+    long long lo;
+    long long hi;
+    Hist life;
+};
+struct LifeCell{
+    long long spread_lo;
+    long long spread_hi;
     long long lo;
     long long hi;
     Hist life;
@@ -33,6 +40,10 @@ struct Params{
     vector<LifeBucket>life_by_place;
     vector<RateBucket>new_by_spread;
     vector<RateBucket>aggressive_by_queue;
+    vector<LifeCell>life_cells;
+    double wide_emptied_share=-1;
+    Hist placement_wide_emptied;
+    Hist placement_wide_other;
 };
 mt19937_64 rng;
 [[noreturn]] void fail(const string &msg){
@@ -87,7 +98,31 @@ bool read_life_bucket(istream &in,Params &p){
     p.life_by_place.push_back(b);
     return true;
 }
-const Hist &life_hist(const Params &p,long long d){
+bool read_life_cell(istream &in,Params &p){
+    LifeCell c;
+    if(!(in>>c.spread_lo>>c.spread_hi>>c.lo>>c.hi) or c.spread_lo>c.spread_hi or c.lo>c.hi or !read_hist(in,c.life,0)){
+        return false;
+    }
+    for(auto &x:p.life_cells){
+        if(c.spread_lo<=x.spread_hi and x.spread_lo<=c.spread_hi and c.lo<=x.hi and x.lo<=c.hi){
+            return false;
+        }
+    }
+    p.life_cells.push_back(c);
+    return true;
+}
+bool read_share(istream &in,double &share){
+    if(share>=0){
+        return false;
+    }
+    return (bool)(in>>share) and share>=0 and share<=1;
+}
+const Hist &life_hist(const Params &p,long long spread,long long d){
+    for(auto &c:p.life_cells){
+        if(spread>=c.spread_lo and spread<=c.spread_hi and d>=c.lo and d<=c.hi){
+            return c.life;
+        }
+    }
     for(auto &b:p.life_by_place){
         if(d>=b.lo and d<=b.hi){
             return b.life;
@@ -170,6 +205,18 @@ Params read_params(const string &path){
         else if(name=="cancel_life_place"){
             ok=read_life_bucket(in,p);
         }
+        else if(name=="cancel_life_cell"){
+            ok=read_life_cell(in,p);
+        }
+        else if(name=="wide_emptied_share"){
+            ok=read_share(in,p.wide_emptied_share);
+        }
+        else if(name=="placement_wide_emptied"){
+            ok=read_hist(in,p.placement_wide_emptied,-max_ticks);
+        }
+        else if(name=="placement_wide_other"){
+            ok=read_hist(in,p.placement_wide_other,-max_ticks);
+        }
         else if(name=="new_rate_spread"){
             ok=read_bucket_rate(in,p.new_by_spread);
         }
@@ -191,6 +238,10 @@ Params read_params(const string &path){
     }
     if(p.new_rate<0 or p.aggressive_rate<0 or p.placement.value.empty() or p.new_size.value.empty() or p.aggressive_size.value.empty() or p.cancel_life.value.empty()){
         fail("missing parameter in "+path+" (need new_rate, aggressive_rate, placement, new_size, aggressive_size, cancel_life)");
+    }
+    int wide_parts=(p.wide_emptied_share>=0)+(!p.placement_wide_emptied.value.empty())+(!p.placement_wide_other.value.empty());
+    if(wide_parts!=0 and wide_parts!=3){
+        fail("need all or none of wide_emptied_share, placement_wide_emptied, placement_wide_other in "+path);
     }
     for(auto &b:p.new_by_spread){
         if(b.rate<0){
@@ -277,14 +328,32 @@ int main(int argc,char**argv){
         }
         return b->rate;
     };
-    auto spread_bucket=[&](){
+    auto current_spread=[&](){
         long long bid=ob.best_bid();
         long long ask=ob.best_ask();
         long long spread=max_ticks;
         if(bid!=OrderBook::none and ask!=OrderBook::none){
             spread=max(1LL,ask-bid);
         }
-        return lookup(p.new_by_spread,spread);
+        return spread;
+    };
+    auto spread_bucket=[&](){
+        return lookup(p.new_by_spread,current_spread());
+    };
+    bool wide_model=p.wide_emptied_share>=0;
+    int emptied=0;
+    auto track=[&](long long b0,long long a0){
+        long long b1=ob.best_bid();
+        long long a1=ob.best_ask();
+        if(current_spread()<2){
+            emptied=0;
+        }
+        else if(b0!=OrderBook::none and (b1==OrderBook::none or b1<b0)){
+            emptied=1;
+        }
+        else if(a0!=OrderBook::none and (a1==OrderBook::none or a1>a0)){
+            emptied=-1;
+        }
     };
     auto redraw=[&](double now){
         const RateBucket *b=spread_bucket();
@@ -318,12 +387,15 @@ int main(int argc,char**argv){
             cancels.pop();
             cancel_commands++;
             orders<<"CANCEL "<<id<<'\n';
+            long long b0=ob.best_bid();
+            long long a0=ob.best_ask();
             if(ob.cancel(id)){
                 if(record){
                     message(stamp,3,id,remaining[id],order_price[id],order_buy[id]);
                 }
                 remaining[id]=0;
                 resting--;
+                track(b0,a0);
                 redraw(t);
             }
             continue;
@@ -335,9 +407,18 @@ int main(int argc,char**argv){
         if(ob.trades().size()+resting+1>max_trades){
             fail("the next order could exceed the trade capacity of "+to_string(max_trades)+" trades");
         }
+        long long bid=ob.best_bid();
+        long long ask=ob.best_ask();
+        long long spread_now=current_spread();
+        const Hist *place_hist=nullptr;
         bool buy=false;
         if(market){
             buy=uniform01()*(rate_buy+rate_sell)<rate_buy;
+        }
+        else if(wide_model and spread_now>=2 and emptied!=0){
+            bool on_emptied=uniform01()<p.wide_emptied_share;
+            buy=on_emptied?emptied==1:emptied==-1;
+            place_hist=on_emptied?&p.placement_wide_emptied:&p.placement_wide_other;
         }
         else{
             buy=uniform01()<0.5;
@@ -353,11 +434,11 @@ int main(int argc,char**argv){
             o.quantity=(int)llround(draw(size_hist));
         }
         else{
-            const RateBucket *sb=spread_bucket();
-            const Hist &place_hist=(sb!=nullptr and !sb->hist.value.empty())?sb->hist:p.placement;
-            long long d=llround(draw(place_hist));
-            long long bid=ob.best_bid();
-            long long ask=ob.best_ask();
+            if(place_hist==nullptr){
+                const RateBucket *sb=spread_bucket();
+                place_hist=(sb!=nullptr and !sb->hist.value.empty())?&sb->hist:&p.placement;
+            }
+            long long d=llround(draw(*place_hist));
             long long ref=start_price;
             if(buy){
                 if(bid!=OrderBook::none){
@@ -389,7 +470,7 @@ int main(int argc,char**argv){
             }
             limit_orders++;
             o.quantity=(int)llround(draw(p.new_size));
-            life=draw(life_hist(p,d));
+            life=draw(life_hist(p,spread_now,d));
         }
         next_id++;
         orders<<(buy?"BUY ":"SELL ")<<o.quantity<<' '<<(market?string("MKT"):formatPrice(o.price))<<'\n';
@@ -426,6 +507,7 @@ int main(int argc,char**argv){
                 cancels.push({t+life,o.id});
             }
         }
+        track(bid,ask);
         redraw(t);
     }
     orders.close();

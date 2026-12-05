@@ -22,6 +22,7 @@ LIFE_EDGES = [0.0] + [10 ** (k / 2) for k in range(-10, 9)] + [None]
 LIFE_BINS_PER_DECADE = 20
 SPREAD_STATES = [("spread 1", 1, 1), ("spread 2+", 2, 1000000)]
 QUEUE_BUCKETS = [(0, 999), (1000, 1999), (2000, 3999), (4000, 7999), (8000, 2000000000)]
+MIN_LIFE_CELL = 100
 PLACE_BUCKETS = [("improve", -1000000, -1), ("join", 0, 0), ("behind 1-2", 1, 2), ("behind 3-5", 3, 5), ("behind 6-20", 6, 20), ("behind 21+", 21, 1000000)]
 
 
@@ -181,6 +182,11 @@ class Flow:
         self.place = {name: Counter() for name, _, _ in SPREAD_STATES}
         self.queue_time = Counter()
         self.agg_bucket = []
+        self.emptied = None
+        self.wide_side = Counter()
+        self.wide_place = {"emptied": Counter(), "other": Counter()}
+        self.gap = None
+        self.gaps = Counter()
 
     @staticmethod
     def spread_state(st):
@@ -209,10 +215,30 @@ class Flow:
         if stamp not in self.exec_times:
             self.new_no_exec[name] += 1
         same = st[0] if direction == 1 else st[1]
-        if same is not None:
-            d = (same - ticks) if direction == 1 else (ticks - same)
-            if PLACE_MIN <= d <= PLACE_MAX:
-                self.place[name][d] += 1
+        d = None if same is None else ((same - ticks) if direction == 1 else (ticks - same))
+        if d is not None and PLACE_MIN <= d <= PLACE_MAX:
+            self.place[name][d] += 1
+        if name != SPREAD_STATES[0][0] and self.emptied is not None:
+            side = "emptied" if direction == self.emptied else "other"
+            self.wide_side[side] += 1
+            if d is not None and PLACE_MIN <= d <= PLACE_MAX:
+                self.wide_place[side][d] += 1
+
+    def transition(self, t, etype, prev, cur):
+        b0, a0, b1, a1 = prev[0], prev[1], cur[0], cur[1]
+        if self.spread_state(cur) == SPREAD_STATES[0][0]:
+            self.emptied = None
+        elif b0 is not None and (b1 is None or b1 < b0):
+            self.emptied = 1
+        elif a0 is not None and (a1 is None or a1 > a0):
+            self.emptied = -1
+        if None in (b0, a0, b1, a1) or t < self.start:
+            return
+        if a0 - b0 == 1 and a1 - b1 >= 2:
+            self.gap = (b0 + a0, "execution" if etype == 4 else "cancel")
+        elif self.gap is not None and a1 - b1 == 1:
+            self.gaps[(self.gap[1], b1 + a1 != self.gap[0])] += 1
+            self.gap = None
 
     def aggressor_start(self, t, direction, st):
         self.agg_bucket.append(self.queue_bucket(st[3] if direction == 1 else st[5]) if t >= self.start else None)
@@ -229,7 +255,13 @@ class Flow:
             sizes = sorted(a for a, b in zip(aggressor, self.agg_bucket) if b == i)
             tm = self.queue_time[i]
             queue.append({"lo": lo, "hi": hi, "seconds": tm, "count": len(sizes), "rate": len(sizes) / tm if tm else None, "sizes": sizes})
-        return {"spread": spread, "queue": queue}
+        gaps = {}
+        for cause in ("execution", "cancel"):
+            kept = self.gaps[(cause, True)]
+            total = kept + self.gaps[(cause, False)]
+            gaps[cause] = {"episodes": total, "kept": kept, "share_kept": kept / total if total else None}
+        wide = {k: {"orders": self.wide_side[k], "placement": sorted(self.wide_place[k].items())} for k in ("emptied", "other")}
+        return {"spread": spread, "queue": queue, "gaps": gaps, "wide": wide}
 
 
 def size_hist(sizes):
@@ -333,7 +365,7 @@ def measure(path, ticker, date, origin, end):
                 flow.new_order(t, row[0], direction, ticks, st)
                 same = st[0] if direction == 1 else st[1]
                 dist = None if same is None else ((same - ticks) if direction == 1 else (ticks - same))
-                orders[oid] = [size, ticks, direction, t, False, dist]
+                orders[oid] = [size, ticks, direction, t, False, dist, flow.spread_state(st)]
                 book.add(direction, ticks, size)
             else:
                 o = orders[oid]
@@ -350,12 +382,14 @@ def measure(path, ticker, date, origin, end):
                     else:
                         fate["cancelled_after_partial_fill" if o[4] else "cancelled"] += 1
                         lives.append(t - o[3])
-                        lives_by_place.append((o[5], t - o[3]))
+                        lives_by_place.append((o[5], o[6], t - o[3]))
                 else:
                     book.reduce(o[2], o[1], cut)
                     if etype == 4:
                         o[4] = True
+            prev = st
             st = book.state()
+            flow.transition(t, etype, prev, st)
 
     while origin + len(mids) <= end:
         mids.append(None if st[0] is None or st[1] is None else (st[0] + st[1]) / 2)
@@ -453,7 +487,33 @@ def life_pairs(lives):
 
 
 def place_lives(raw):
-    return [(name, lo, hi, sorted(x for d, x in raw["lives_by_place"] if d is not None and lo <= d <= hi)) for name, lo, hi in PLACE_BUCKETS]
+    return [(name, lo, hi, sorted(x for d, _, x in raw["lives_by_place"] if d is not None and lo <= d <= hi)) for name, lo, hi in PLACE_BUCKETS]
+
+
+def place_label(lo, hi):
+    if lo <= PLACE_BUCKETS[0][1]:
+        return "improve" if hi == -1 else f"<= {hi}"
+    if hi >= PLACE_BUCKETS[-1][2]:
+        return f">= {lo}"
+    return str(lo) if lo == hi else f"{lo}..{hi}"
+
+
+def life_cells(raw):
+    cells = []
+    for sname, slo, shi in SPREAD_STATES:
+        merged = []
+        for _, lo, hi in PLACE_BUCKETS:
+            v = [x for d, st, x in raw["lives_by_place"] if st == sname and d is not None and lo <= d <= hi]
+            if merged and len(merged[-1][2]) < MIN_LIFE_CELL:
+                merged[-1] = [merged[-1][0], hi, merged[-1][2] + v]
+            else:
+                merged.append([lo, hi, v])
+        if len(merged) > 1 and len(merged[-1][2]) < MIN_LIFE_CELL:
+            last = merged.pop()
+            merged[-1] = [merged[-1][0], last[1], merged[-1][2] + last[2]]
+        for lo, hi, v in merged:
+            cells.append((sname, slo, shi, lo, hi, sorted(v)))
+    return cells
 
 
 def params_text(r, raw):
@@ -471,6 +531,15 @@ def params_text(r, raw):
     for _, lo, hi, v in place_lives(raw):
         if v:
             lines.append(hist_line(f"cancel_life_place {lo} {hi}", life_pairs(v)))
+    for _, slo, shi, lo, hi, v in life_cells(raw):
+        if v:
+            lines.append(hist_line(f"cancel_life_cell {slo} {shi} {lo} {hi}", life_pairs(v)))
+    wide = raw["flow"]["wide"]
+    total = wide["emptied"]["orders"] + wide["other"]["orders"]
+    if total and wide["emptied"]["placement"] and wide["other"]["placement"]:
+        lines.append(f"wide_emptied_share {wide['emptied']['orders'] / total:.6f}")
+        lines.append(hist_line("placement_wide_emptied", wide["emptied"]["placement"]))
+        lines.append(hist_line("placement_wide_other", wide["other"]["placement"]))
     for x in raw["flow"]["spread"]:
         if x["rate"] is not None and x["placement"]:
             lines.append(f"new_rate_spread {x['lo']} {x['hi']} {x['rate']:.6f}")
@@ -516,7 +585,7 @@ def main():
     for path in files:
         print(f"{path.name} ...", flush=True)
         raw, r = calibrate(path)
-        by_place.append((r["ticker"], place_lives(raw)))
+        by_place.append((r["ticker"], place_lives(raw), life_cells(raw)))
         flows.append((r["ticker"], raw["flow"]))
         out = OUT_DIR / f"{r['ticker']}.json"
         out.write_text(json.dumps(r, indent=1))
@@ -578,8 +647,14 @@ def main():
             print("  ".join("-" * w for w in widths))
     print()
     print("Cancel lifetime by placement at entry (cancelled orders only; written to the .params files):")
-    for ticker, buckets in by_place:
+    for ticker, buckets, _ in by_place:
         print(f"  {ticker}: " + "; ".join(f"{name} n={len(v)} median {secs(rank(v, 0.5))} mean {secs(sum(v) / len(v)) if v else '-'}" for name, _, _, v in buckets))
+    print()
+    print(f"Cancel lifetime by spread at arrival and placement (cells with fewer than {MIN_LIFE_CELL} orders merged; written to the .params files):")
+    for ticker, _, cells in by_place:
+        print(f"  {ticker}:")
+        for sname, _, _, lo, hi, v in cells:
+            print(f"    {sname:10s} {place_label(lo, hi):10s} n={len(v):6d}  median {secs(rank(v, 0.5)):>9s}  mean {secs(sum(v) / len(v)) if v else '-':>9s}")
     print()
     print(f"State-dependent order flow after the {WARMUP:.0f} s warm-up (written to the .params files):")
     for ticker, fl in flows:
@@ -592,6 +667,21 @@ def main():
             label = f"{q['lo']}+" if q["hi"] >= 2000000000 else f"{q['lo']}-{q['hi']}"
             print(f"    {label:10s} side-time {q['seconds']:7.1f} s  orders {q['count']:5d}  rate {fmt_num(q['rate'], 4)}/s"
                   f"  size median {rank(q['sizes'], 0.5)}  mean {fmt_num(sum(q['sizes']) / len(q['sizes']) if q['sizes'] else None, 0)}")
+    print()
+    print("New orders during a wide spread, by side relative to the side whose best level just emptied (written to the .params files):")
+    for ticker, fl in flows:
+        w = fl["wide"]
+        total = w["emptied"]["orders"] + w["other"]["orders"]
+        parts = []
+        for k in ("emptied", "other"):
+            pl = dict(w[k]["placement"])
+            n = sum(pl.values())
+            top = ", ".join(f"{d:+d}: {pc(c / n)}" for d, c in sorted(pl.items(), key=lambda kv: -kv[1])[:4]) if n else "-"
+            parts.append(f"{k} side {w[k]['orders']} ({pc(share(w[k]['orders'], total))}), top placements {top}")
+        print(f"  {ticker}: " + "; ".join(parts))
+        g = fl["gaps"]
+        print(f"    gaps where the price kept the move: opened by execution {pc(g['execution']['share_kept'])} of {g['execution']['episodes']},"
+              f" opened by cancel {pc(g['cancel']['share_kept'])} of {g['cancel']['episodes']}")
     print()
     print("Effect of ignoring the first 60 s (all events -> after warm-up):")
     for r in res:

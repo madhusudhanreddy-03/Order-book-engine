@@ -2,13 +2,12 @@
 """validate.py <TICKER> <seeds> [label]: compare the simulator with the real data.
 
 Runs build/sim with data/calib/<TICKER>.params for seeds 1..N over 3600
-simulated seconds, measures every <prefix>_message.csv with the same code
-calibrate.py uses on the real LOBSTER file, and prints each target statistic
+simulated seconds, measures every <prefix>_message.csv and the real LOBSTER
+file in data/lobster/ with the same calibrate.py code, and prints each target statistic
 for the real data next to the simulated mean +- standard error across seeds.
 Outputs go in data/sim/ (git-ignored). With a label, the table is also
 written to data/sim/validation_<TICKER>_<label>.txt.
 """
-import json
 import math
 import os
 import statistics
@@ -30,6 +29,12 @@ OPEN = 34200.0
 
 def per_sec(r, n):
     return n / r["window_seconds"]
+
+
+def mid_ratio(r):
+    a = r["targets"]["mid_change"]["1s"]["std_ticks"]
+    b = r["targets"]["mid_change"]["10s"]["std_ticks"]
+    return b / a if a and b is not None else None
 
 
 def pick(*keys):
@@ -60,6 +65,9 @@ TARGETS = [
     ("Best ask qty p90", pick("targets", "best_depth", "ask_qty", "p90"), "num"),
     ("Queue at traded price median", pick("targets", "queue_at_trade", "median"), "num"),
     ("Queue at traded price p90", pick("targets", "queue_at_trade", "p90"), "num"),
+    ("Gaps opened by execution: price keeps move", pick("gaps", "execution", "share_kept"), "pct"),
+    ("Gaps opened by cancel: price keeps move", pick("gaps", "cancel", "share_kept"), "pct"),
+    ("Mid std ratio 10 s / 1 s", lambda r: mid_ratio(r), "num"),
 ]
 
 FLOW = [
@@ -94,9 +102,17 @@ def run_sim(params, seed):
     return prefix
 
 
+def with_gaps(raw, r):
+    return {**r, "gaps": raw["flow"]["gaps"]}
+
+
 def measure(args):
     prefix, ticker = args
-    return calibrate.measure(Path(f"{prefix}_message.csv"), ticker, "sim", OPEN, OPEN + SECONDS)[1]
+    return with_gaps(*calibrate.measure(Path(f"{prefix}_message.csv"), ticker, "sim", OPEN, OPEN + SECONDS))
+
+
+def measure_real(path):
+    return with_gaps(*calibrate.calibrate(path))
 
 
 def table(title, rows, real, sims):
@@ -134,21 +150,24 @@ def main():
         print("label may only contain letters, digits, '-', '_' and '.'")
         sys.exit(1)
     params = CALIB / f"{ticker}.params"
-    real_json = CALIB / f"{ticker}.json"
-    for f in (params, real_json):
-        if not f.is_file():
-            print(f"{f.relative_to(ROOT)} not found; run python calibrate.py first")
-            sys.exit(1)
+    if not params.is_file():
+        print(f"{params.relative_to(ROOT)} not found; run python calibrate.py first")
+        sys.exit(1)
+    real_files = sorted(f for f in calibrate.LOBSTER.glob(f"{ticker}_*_message_50.csv") if calibrate.NAME.match(f.name))
+    if len(real_files) != 1:
+        print(f"expected one {ticker}_*_message_50.csv in {calibrate.LOBSTER.relative_to(ROOT)}, found {len(real_files)}")
+        sys.exit(1)
     if not SIM.is_file():
         print('Build first: cmake -S . -B build -G "MinGW Makefiles" then cmake --build build')
         sys.exit(1)
-    real = json.loads(real_json.read_text())
     OUT.mkdir(parents=True, exist_ok=True)
     print(f"Running {SIM.relative_to(ROOT)} for seeds 1..{seeds}, {SECONDS} s each ...", flush=True)
     prefixes = [run_sim(params, s) for s in range(1, seeds + 1)]
-    print("Measuring the simulated message files ...", flush=True)
+    print("Measuring the real and simulated message files ...", flush=True)
     with ProcessPoolExecutor() as ex:
+        real_job = ex.submit(measure_real, real_files[0])
         sims = list(ex.map(measure, [(p, ticker) for p in prefixes]))
+        real = real_job.result()
     name = f" ({label})" if label else ""
     lines = [f"{ticker}{name}: real {real['source']} vs {seeds} simulated hours (after calibrate.py's {calibrate.WARMUP:.0f} s warm-up)", ""]
     lines += table("Target statistic", TARGETS, real, sims)
