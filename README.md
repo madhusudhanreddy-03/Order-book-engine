@@ -236,6 +236,64 @@ The engine made 4,104 trades in all. 70 of them (in 50 IOCs) hit an order that h
 
 The effect stays small: over the whole hour, 98.4% of IOCs still match the real trade exactly.
 
+### Five stocks
+
+**Data.** Five LOBSTER message files, all from 2012-06-21 on Nasdaq, in `data\lobster\`. As with AAPL, they are not in the repo (`data/` is in `.gitignore`): download the free sample files from lobsterdata.com and put the message files (not the order book files) in `data\lobster\`. The two numbers in each file name are the start and end in milliseconds after midnight, and the last number is how many price levels per side LOBSTER recorded.
+
+| File | Covers | Levels |
+|---|---|---|
+| `AAPL_2012-06-21_34200000_37800000_message_50.csv` | 9:30-10:30 | 50 |
+| `MSFT_2012-06-21_34200000_37800000_message_50.csv` | 9:30-10:30 | 50 |
+| `SPY_2012-06-21_34200000_37800000_message_50.csv` | 9:30-10:30 | 50 |
+| `GOOG_2012-06-21_34200000_57600000_message_10.csv` | 9:30-16:00 | 10 |
+| `INTC_2012-06-21_34200000_57600000_message_10.csv` | 9:30-16:00 | 10 |
+
+`replay_all.py` checks that every price fits the engine (1 to 1,000,000 ticks; all do), runs `convert_lobster.py` and `check_real.py` on each file, and prints one table. Measures marked "real data" are computed from the message file alone, without the engine.
+
+| | AAPL | GOOG | INTC | MSFT | SPY |
+|---|---|---|---|---|---|
+| Levels in the file | 50 | 10 | 10 | 50 | 50 |
+| Hours covered | 1 | 6.5 | 6.5 | 1 | 1 |
+| Price range (dollars) | 477.00-698.95 | 563.49-580.94 | 26.52-27.68 | 22.53-2,000.00 | 125.12-161.42 |
+| Events | 91,997 | 147,916 | 624,040 | 141,507 | 1,154,737 |
+| Events per hour | 91,997 | 22,756 | 96,006 | 141,507 | 1,154,737 |
+| Engine lines written | 89,712 | 140,640 | 618,605 | 140,837 | 1,153,282 |
+| Cancel share of lines | 45.6% | 44.2% | 44.9% | 45.1% | 47.3% |
+| Skipped: hidden executions | 2,201 | 3,913 | 3,559 | 606 | 1,203 |
+| Skipped: unknown order id | 84 | 3,363 | 1,876 | 64 | 252 |
+| Expected trades (one per IOC) | 4,055 | 7,233 | 28,401 | 6,549 | 33,140 |
+| **Exact** | **98.4%** | **58.2%** | **72.5%** | **88.4%** | **80.1%** |
+| Same price and qty, different resting order | 0.9% | 4.5% | 25.5% | 10.8% | 19.0% |
+| Different price | 0.7% | 27.5% | <0.1% | 0.1% | 0.2% |
+| No fill | <0.1% | 9.1% | 1.6% | 0.5% | 0.5% |
+| Other | 0 | 0.8% | 0.3% | 0.2% | 0.3% |
+| **Exact without the 10-level cause** (see below) | 98.4% | 98.1% | 87.0% | 88.4% | 80.1% |
+| Hindsight cancels added for that | 0 | 2,786 | 1,570 | 8 | 19 |
+| Real data: executions on the oldest live order at their price | 99.4% | 62.1% | 45.6% | 96.9% | 94.4% |
+| Same, after the hindsight cancels | 99.4% | 99.9% | 97.6% | 96.9% | 94.4% |
+| Real data: orders queued at the traded price, median / 90th percentile (after the hindsight cancels) | 1 / 2 | 1 / 3 | 11 / 37 | 6 / 17 | 5 / 16 |
+| Most resting orders at once | 413 | 3,944 | 5,036 | 1,325 | 705 |
+| Most price levels in use at once | 240 | 1,632 | 193 | 158 | 163 |
+| Widest best bid to best ask (ticks) | 92 | 235 | 5 | 16 | 16 |
+
+The last three rows follow the real events as converted. For GOOG and INTC they are inflated by the leftover orders described below. MSFT's 22.53 and 2,000.00 are quotes far from the market (it traded near 31); they still fit the engine.
+
+Only AAPL reaches 95%. There are two root causes, and almost every other mismatch is a knock-on effect of one of them.
+
+**Root cause 1: missing cancels in 10-level files (GOOG, INTC).** A 10-level file only records events within 10 price levels of the best price. An order placed near the best price, which is cancelled after the price has moved more than 10 levels away, never gets its cancel in the file. It stays in the engine's book forever, and when the price comes back the engine trades with it. For example, GOOG #1157 (BUY 100 @ 575.76) is added at 9:36 and never appears in the file again. Later, a real execution at 575.75 becomes a SELL IOC at 575.75 that hits #1157 in the engine, because a sell must take the higher bid first, so the IOC trades at a different price than in reality. New limit orders also cross these leftover orders as they arrive: GOOG #3522 (SELL 100 @ 575.36) traded with an old bid at 575.36 the moment it arrived, so when its real execution came, the engine had nothing left (no fill). The engine made 4,394 trades between two limit orders on GOOG, against 1 on AAPL. The real data shows the same thing without the engine: only 62.1% (GOOG) and 45.6% (INTC) of real executions hit the oldest live order at their price, because the file still shows the leftover orders as live.
+
+**Root cause 2: the exchange does not always fill the oldest displayed order.** In the 50-level files, nothing is missing, yet the real data alone shows that 0.6% of AAPL's executions, 3.1% of MSFT's and 5.6% of SPY's hit an order that was not the oldest live order at that price. For example, SPY #1 (SELL 1,300 @ 135.65) was the first order of the hour. 37 ms later, three executions at 135.65 took newer orders (#28, #29, #39) while #1 stayed in the book; it was deleted 9 ms after that without ever trading. INTC #64 arrives in the file after #57 at the same price but was filled first. Nasdaq order ids rise during the day, and #64's id (13,820,460) is far below #57's (16,207,016), so #64 was entered earlier, before the open. Other skipped orders have no such sign. **The reason the exchange skipped an older order is not in the data.** The message file records what happened, not why. Strict price-time priority fills the oldest order, so every such case is a guaranteed mismatch.
+
+**The cascade.** One skipped order causes several mismatches. The engine fills the older order instead of the real one, so the real one stays in the engine's book, with no cancel ever coming for it, because in reality it traded. The older order is gone from the engine's book, but in reality it is still there. Later IOCs at that price then hit the wrong order, hit orders that were already used up in reality (shown as "stale" by `check_real.py`: 3,551 engine trades in SPY), or find nothing (no fill). On the 50-level files, each skipped order became about 3 to 4 non-exact IOCs: SPY has 1,872 skips and 6,610 non-exact IOCs, MSFT 203 and 762, AAPL 24 and 66.
+
+**How the 10-level data was corrected.** `replay_all.py` writes a corrected copy of each message file. Just before each real execution, it adds a cancel for every live order on that side that never appears again in the file and is ahead of the executed order (a better price, or the same price and earlier). In a 10-level file, such an order must have been cancelled out of view. This uses hindsight, so it is a way to measure the cause, not a way to convert data. The corrected replay gives the "exact without the 10-level cause" row.
+
+**How the correction was checked.** `check_10level.py` cuts each 50-level file down to 10 levels the way LOBSTER does. It keeps an event only when its price is within the best 10 price levels on its side, counting levels from the orders known in the file: after the event for a new order, before it for a cancel or execution. Halts are always kept. This drops 20.7%, 5.9% and 2.9% of the events of AAPL, MSFT and SPY. Exact fell from 98.4/88.4/80.1% (AAPL/MSFT/SPY) to 63.7/67.5/68.7%, with the same mismatch types as the real 10-level files: mostly "different price" for AAPL, like GOOG, and mostly "different resting order" for MSFT and SPY, like INTC. The script then applies the same hindsight cancels as `replay_all.py` (1,042, 547 and 2,223 cancels added), which brought them back to 98.3/88.4/80.0%. On the original 50-level files, the correction adds only 0, 8 and 19 cancels and changes nothing.
+
+So for GOOG, about 40 of the 42 missing points are due to having only 10 levels (98.1% exact after the correction). For INTC, about 14.5 of the 27.5 missing points are (87.0% after the correction); the other 13 come from root cause 2, which hits 2.4% of INTC's executions. For MSFT and SPY, none of the gap is due to levels.
+
+**Why the price level decides whether queue order matters.** AAPL and GOOG traded near $580, where one cent is a tiny step. Just before 96% of their executions, the best bid and best ask were 3 or more cents apart (measured once on the corrected files), and the median number of orders resting at the traded price is 1. Usually there is only one order to fill, so priority rarely decides anything, and both match about 98%. MSFT, INTC and SPY traded at $27-135, where one cent is a large step. Just before 88% (SPY), 95% (MSFT) and 97% (INTC) of their executions, the spread was exactly one cent, so orders pile up at the same few prices: a median of 5-11 orders at the traded price, and 16-37 at the 90th percentile. Which order trades then depends entirely on the queue, so every departure from strict time order shows up as a mismatch and starts a cascade through a long queue. How often the exchange departs from time order still differs between these three stocks: 2.4% of INTC's executions (after the correction), 3.1% of MSFT's and 5.6% of SPY's. That is why SPY is lowest at 80.1%.
+
 Run it:
 
 ```powershell
@@ -243,7 +301,14 @@ cmake --build build
 python convert_lobster.py   # reads data\lobster\*_message_50.csv (or a path given as the first argument), writes real.txt and real_expected.csv
 python check_real.py        # per-IOC report; always exits with 0
 cmd /c "build\ob.exe < real.txt > out_real.txt"   # timings print to stderr
+
+python convert_lobster.py data\lobster\SPY_2012-06-21_34200000_37800000_message_50.csv data\spy   # writes data\spy.txt and data\spy_expected.csv
+python check_real.py data\spy
+python replay_all.py        # every *_message_*.csv in data\lobster\: the table above, plus the first 3 examples of each mismatch type for stocks below 95%; about a minute
+python check_10level.py     # every *_message_50.csv: exact as given, cut to 10 levels, and cut then corrected; files in data\check_10level\
 ```
+
+`replay_all.py` writes its files to `data\`: `replay_<stock>_<date>_<levels>.txt` and `_expected.csv`, the corrected message file `corrected_<name>.csv` and its replay.
 
 ## Performance
 
@@ -393,12 +458,33 @@ Ops/sec is higher on the real data because almost half of its lines are cancels,
 
 Caution: the real run is only about 11 ms (individual runs 0.0108-0.0115 s), so one interruption by the OS would move it noticeably. The book is also small: following the real data, at most 413 orders rest at once, on at most 240 price levels, so everything stays in cache. This shows the engine keeps up with real order flow with room to spare, not how it behaves on a deep book. `big.txt` matched in 0.165 s here against 0.152 s in Finding 8: drift between sessions, so compare only within one session.
 
+**Finding 10: an hour of SPY, 1.15 million real events, matches in 0.14 s (~8.3M ops/sec).** The replay files of all five stocks from "Five stocks" (written by `replay_all.py`) and `big.txt` were run interleaved in one session, 5 rounds of all six, after `cmake --build build` (up to date):
+
+| Measure | SPY hour | AAPL hour | MSFT hour | GOOG day | INTC day | Synthetic (`big.txt`) |
+|---|---|---|---|---|---|---|
+| Lines | 1,153,282 | 89,712 | 140,837 | 140,640 | 618,605 | 1,000,000 |
+| Cancels | 544,974 (47%) | 40,932 (46%) | 63,475 (45%) | 62,131 (44%) | 277,579 (45%) | 179,584 (18%) |
+| Modifies | 2,176 | 469 | 867 | 18 | 7,835 | 0 |
+| Load (read and parse) | 0.252 s | 0.019 s | 0.027 s | 0.027 s | 0.125 s | 0.217 s |
+| Matching | 0.1385 s | 0.0108 s | 0.0174 s | 0.0174 s | 0.0769 s | 0.1625 s |
+| Matching, individual runs | 0.1359-0.1452 s | 0.0107-0.0124 s | 0.0166-0.0180 s | 0.0169-0.0183 s | 0.0739-0.0883 s | 0.1469-0.1703 s |
+| Throughput, orders/sec | ~4.38M | ~4.45M | ~4.39M | ~4.51M | ~4.33M | ~5.05M |
+| Throughput, ops/sec | ~8.33M | ~8.27M | ~8.08M | ~8.08M | ~8.05M | ~6.15M |
+| Order P50 / P99 / P99.9 | 0.1 / 0.1 / 0.3 µs | 0.1 / 0.1 / 0.4 µs | 0.1 / 0.1 / 0.3 µs | 0.1 / 0.2 / 0.4 µs | 0.1 / 0.1 / 0.3 µs | 0.1 / 0.3 / 0.6 µs |
+| Cancel P50 / P99 / P99.9 | 0.1 / 0.1 / 0.3 µs | 0.1 / 0.1 / 0.3 µs | 0.1 / 0.1 / 0.3 µs | 0.1 / 0.1 / 0.3 µs | 0.1 / 0.1 / 0.3 µs | 0.1 / 0.5 / 0.7 µs |
+| Modify P50 / P99 / P99.9 | 0.1 / 0.2 / 0.3 µs | 0.1 / 0.1 / 0.2 µs | 0.1 / 0.1 / 0.3 µs | 0.1 / 0.1 / 0.1 µs | 0.1 / 0.1 / 0.3 µs | none |
+
+SPY's hour is the main real-data number: it has about as many lines as `big.txt` and is the busiest file by far (1.15M events in one hour). Its matching takes about 15% less time than `big.txt`'s, because 47% of its lines are cancels against 18%, and cancels are cheaper than orders. Throughput is about 8M ops/sec on all five stocks, so the cost per line does not depend on the stock, the price level or the length of the queues. All modifies come from partial cancels, so they lower the quantity at the same price and take the keep-place path. GOOG has only 18, too few for meaningful percentiles.
+
+The same caution as in Finding 9 applies. The books are small: SPY has at most 705 resting orders on 163 price levels, so everything stays in cache. The largest book is INTC's (5,036 resting orders, inflated by the leftover orders of its 10-level file), and it runs at the same speed. The replay ignores timestamps, so this measures how fast the engine works through the events, not how it handles real bursts. In this session AAPL matched in 0.0108 s and `big.txt` in 0.1625 s, against 0.0112 s and 0.165 s in Finding 9: drift between sessions, so compare only within one session.
+
 **Lessons from measurement bugs.** Two bugs affected earlier numbers and are corrected above. (1) Cancel percentiles were indexed with the order count instead of the cancel count, so they read unwritten memory and showed 0 µs. (2) The duplicate-insertion bug in Testing item 6 made one version's P99.9 look like 6.3 µs; with the bug fixed it is 2.3 µs. Both were found by distrusting numbers that looked too good or unexplained, and checking them against the reference engine.
 
 ## Limitations and next steps
 
 - Single-threaded, synthetic random data, one machine. The numbers show relative improvements, not exchange-grade guarantees.
-- The real-data replay covers one hour of one stock (AAPL) on one day in 2012. It is one sample of real order flow, not a general result.
+- The real-data replay covers five stocks on one day in 2012: one hour each of AAPL, MSFT and SPY, and the full day of GOOG and INTC, the last two with only 10 levels. It is a small sample of real order flow, not a general result.
+- The 10-level correction in "Five stocks" uses hindsight (an order never seen again must have been cancelled out of view). It measures how much the missing levels cost, but it is not a way to convert data. Its check (`check_10level.py`) counts price levels only from orders known in the file, so orders placed before 9:30 are left out of the level count.
 - The replay ignores timestamps: lines are processed back to back, so it measures how fast the engine works through the events, not its behaviour under real arrival times and bursts.
 - Hidden orders are not modelled: hidden executions (2,201 in the sample) are skipped, and the engine has no hidden or reserve order type, so hidden liquidity never takes part in matching.
 - Prices are limited to 0.01-10,000.00, because each side is an array of 1,000,001 levels (8 MB per side). Moving the best price past empty levels costs one step per empty level, which is cheap here but would hurt with sparse, wide books.

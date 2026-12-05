@@ -7,8 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 EXE = ROOT / "build" / ("ob.exe" if os.name == "nt" else "ob")
-INPUT = ROOT / "real.txt"
-EXPECTED = ROOT / "real_expected.csv"
+DEFAULT_PREFIX = ROOT / "real"
 
 EXACT = "exact"
 DIFF_REST = "same price and qty, different resting order"
@@ -18,16 +17,20 @@ OTHER = "other"
 CLASSES = [EXACT, DIFF_REST, DIFF_PRICE, NO_FILL, OTHER]
 
 
-def main():
-    if not EXE.is_file():
-        print(f"{EXE} not found. Build first: cmake --build build")
-        sys.exit(1)
-    for p in (INPUT, EXPECTED):
-        if not p.is_file():
-            print(f"{p.name} not found. Run convert_lobster.py first.")
-            sys.exit(1)
+def input_paths(prefix):
+    prefix = Path(prefix)
+    return prefix.parent / (prefix.name + ".txt"), prefix.parent / (prefix.name + "_expected.csv")
 
-    with open(EXPECTED, newline="") as f:
+
+def check(prefix=DEFAULT_PREFIX):
+    input_path, expected_path = input_paths(prefix)
+    if not EXE.is_file():
+        raise SystemExit(f"{EXE} not found. Build first: cmake --build build")
+    for p in (input_path, expected_path):
+        if not p.is_file():
+            raise SystemExit(f"{p} not found. Run convert_lobster.py first.")
+
+    with open(expected_path, newline="") as f:
         expected = [
             {
                 "ioc": int(r["ioc_id"]),
@@ -39,7 +42,7 @@ def main():
         ]
     expected_by_ioc = {e["ioc"]: e for e in expected}
 
-    input_lines = INPUT.read_text().splitlines()
+    input_lines = input_path.read_text().splitlines()
     id_line = {}
     ioc_side = {}
     remaining = {}
@@ -67,12 +70,10 @@ def main():
         elif w[0] == "CANCEL":
             remaining.pop(int(w[1]), None)
 
-    with open(INPUT, "rb") as f:
+    with open(input_path, "rb") as f:
         run = subprocess.run([str(EXE)], stdin=f, capture_output=True)
     if run.returncode != 0:
-        print(f"ob exited with code {run.returncode}")
-        print(run.stderr.decode(errors="replace"))
-        return
+        return {"error": f"ob exited with code {run.returncode}\n{run.stderr.decode(errors='replace')}"}
 
     fills = {}
     engine_trades = 0
@@ -115,37 +116,64 @@ def main():
     for e in expected:
         by_class[classify(e)].append(e)
 
-    total = len(expected)
+    return {
+        "total": len(expected),
+        "by_class": by_class,
+        "engine_trades": engine_trades,
+        "no_ioc_trades": no_ioc_trades,
+        "stale_trades": stale_trades,
+        "stale_iocs": len(stale_iocs),
+        "fills": fills,
+        "fully_executed_at": fully_executed_at,
+        "id_line": id_line,
+        "input_lines": input_lines,
+    }
+
+
+def examples(r, count=3):
+    out = []
+
+    def show(oid):
+        n = r["id_line"].get(oid)
+        return f"line {n}: {r['input_lines'][n - 1]}" if n else "not in input"
+
+    for c in CLASSES[1:]:
+        if not r["by_class"][c]:
+            continue
+        out.append("")
+        out.append(f"First examples: {c}")
+        for e in r["by_class"][c][:count]:
+            out.append(f"  IOC #{e['ioc']} {show(e['ioc'])}")
+            out.append(f"    expected: resting #{e['resting']} {e['qty']} @ {e['price']}   {show(e['resting'])}")
+            got = r["fills"].get(e["ioc"], [])
+            if not got:
+                out.append("    engine:   no fill")
+            for resting, qty, price, stale in got:
+                note = f"  [stale: fully executed at IOC #{r['fully_executed_at'][resting]}]" if stale else ""
+                out.append(f"    engine:   resting #{resting} {qty} @ {price}   {show(resting)}{note}")
+    return out
+
+
+def main():
+    prefix = Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_PREFIX
+    r = check(prefix)
+    if "error" in r:
+        print(r["error"])
+        return
+    total = r["total"]
     print(f"Expected trades (one per IOC): {total}")
-    print(f"Engine trades: {engine_trades}")
-    if no_ioc_trades:
-        print(f"Engine trades without an IOC: {no_ioc_trades}")
+    print(f"Engine trades: {r['engine_trades']}")
+    if r["no_ioc_trades"]:
+        print(f"Engine trades without an IOC: {r['no_ioc_trades']}")
     print()
     for c in CLASSES:
-        n = len(by_class[c])
+        n = len(r["by_class"][c])
         pct = 100.0 * n / total if total else 0.0
         print(f"  {c:<45} {n:>6}  {pct:5.1f}%")
     print()
-    print(f"Engine trades against an order already fully executed in the real data: {stale_trades} (in {len(stale_iocs)} IOCs)")
-
-    def show(oid):
-        n = id_line.get(oid)
-        return f"line {n}: {input_lines[n - 1]}" if n else "not in input"
-
-    for c in CLASSES[1:]:
-        if not by_class[c]:
-            continue
-        print()
-        print(f"First examples: {c}")
-        for e in by_class[c][:3]:
-            print(f"  IOC #{e['ioc']} {show(e['ioc'])}")
-            print(f"    expected: resting #{e['resting']} {e['qty']} @ {e['price']}   {show(e['resting'])}")
-            got = fills.get(e["ioc"], [])
-            if not got:
-                print("    engine:   no fill")
-            for resting, qty, price, stale in got:
-                note = f"  [stale: fully executed at IOC #{fully_executed_at[resting]}]" if stale else ""
-                print(f"    engine:   resting #{resting} {qty} @ {price}   {show(resting)}{note}")
+    print(f"Engine trades against an order already fully executed in the real data: {r['stale_trades']} (in {r['stale_iocs']} IOCs)")
+    for line in examples(r):
+        print(line)
 
 
 if __name__ == "__main__":

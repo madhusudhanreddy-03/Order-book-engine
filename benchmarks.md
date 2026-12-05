@@ -152,3 +152,35 @@
 - big.txt matching 0.165 s here vs 0.152 s in the Totals entry above: day-to-day drift.
 - Real run is ~11 ms with a small book: noisy, and not a deep-book test.
 - Max values not recorded (vary widely between runs).
+
+## Real data: five LOBSTER stocks (Dec 5)
+- Data: LOBSTER message files, 2012-06-21 (Nasdaq), in data/lobster (not in the repo; free samples from lobsterdata.com): AAPL, MSFT, SPY 9:30-10:30 with 50 levels; GOOG, INTC 9:30-16:00 with 10 levels. All prices fit 1-1,000,000 ticks (0 rows outside).
+- convert_lobster.py <message.csv> <out_prefix> and check_real.py <out_prefix> take arguments now; with none they still write and read real.txt (output byte-identical to Dec 3). replay_all.py runs both on every file and prints one table.
+- Per stock, AAPL / GOOG / INTC / MSFT / SPY:
+  - Events: 91,997 / 147,916 / 624,040 / 141,507 / 1,154,737; per hour: 91,997 / 22,756 / 96,006 / 141,507 / 1,154,737
+  - Lines written: 89,712 / 140,640 / 618,605 / 140,837 / 1,153,282; cancel share 45.6 / 44.2 / 44.9 / 45.1 / 47.3%
+  - Skipped hidden executions: 2,201 / 3,913 / 3,559 / 606 / 1,203; unknown order id: 84 / 3,363 / 1,876 / 64 / 252
+  - Expected trades: 4,055 / 7,233 / 28,401 / 6,549 / 33,140
+  - Exact: 98.4 / 58.2 / 72.5 / 88.4 / 80.1%
+  - Different resting order: 36 / 327 / 7,253 / 706 / 6,290; different price: 28 / 1,987 / 4 / 7 / 72; no fill: 2 / 658 / 457 / 33 / 152; other: 0 / 55 / 91 / 16 / 96
+  - Engine trades: 4,104 / 12,655 / 35,441 / 6,961 / 37,860; against an order already fully executed in the real data: 70 / 1,794 / 4,004 / 366 / 3,551; between two limit orders: 1 / 4,394 / 2,758 / 32 / 1,173
+  - Book following the real events: max resting 413 / 3,944 / 5,036 / 1,325 / 705; max price levels 240 / 1,632 / 193 / 158 / 163; widest bid-ask 92 / 235 / 5 / 16 / 16 ticks
+- Real data alone (no engine), from replay_all.py:
+  - Executions on the oldest live order at their price (file order): 99.4 / 62.1 / 45.6 / 96.9 / 94.4%
+  - Orders queued at the traded price, median / p90: 1/2, 2/5, 17/47, 6/17, 5/16 as given; 1/2, 1/3, 11/37, 6/17, 5/16 after hindsight cancels
+- 10-level correction (hindsight cancels, in replay_all.py): before each real execution, cancel every live order on that side never seen again in the file and ahead of the executed order. Cancels added: 0 / 2,786 / 1,570 / 8 / 19. Oldest-order share after: 99.4 / 99.9 / 97.6 / 96.9 / 94.4%. Exact after: 98.4 / 98.1 / 87.0 / 88.4 / 80.1%.
+- Check of the correction (check_10level.py; first run as a one-off script, same numbers): the 50-level files cut to 10 levels (events more than 10 levels from the best price dropped, levels counted from orders known in the file; dropped 20.7 / 5.9 / 2.9% of events for AAPL / MSFT / SPY). Exact 98.4 / 88.4 / 80.1% -> 63.7 / 67.5 / 68.7%; with hindsight cancels (1,042 / 547 / 2,223 added) back to 98.3 / 88.4 / 80.0%.
+- One-off analysis (not in the repo):
+  - Of the executions not on the oldest order in the uncorrected 10-level files, the skipped order is never seen again in 2,739 of 2,744 (GOOG) and 15,049 of 15,445 (INTC).
+  - Spread just before executions: 1 tick for 1% (AAPL, GOOG), 97% (INTC), 95% (MSFT), 88% (SPY); 3+ ticks for 96% (AAPL, GOOG).
+  - Same-instant sweeps listed out of order: comparing whole sweeps instead of single IOCs changes 3 IOCs in total (MSFT).
+- Benchmark: cmake --build build (up to date), then 5 rounds of (AAPL, GOOG, INTC, MSFT, SPY replay files, big.txt), median of 5:
+  - SPY hour: 1,153,282 lines (544,974 cancels, 2,176 modifies); load 0.252 s; matching 0.1385 s (runs 0.1359-0.1452); ~4.38M orders/sec, ~8.33M ops/sec; order 0.1/0.1/0.3 us, cancel 0.1/0.1/0.3 us, modify 0.1/0.2/0.3 us
+  - AAPL hour: load 0.019 s; matching 0.0108 s (0.0107-0.0124); ~4.45M orders/sec, ~8.27M ops/sec; order 0.1/0.1/0.4, cancel 0.1/0.1/0.3, modify 0.1/0.1/0.2 us
+  - MSFT hour: load 0.027 s; matching 0.0174 s (0.0166-0.0180); ~4.39M orders/sec, ~8.08M ops/sec; order 0.1/0.1/0.3, cancel 0.1/0.1/0.3, modify 0.1/0.1/0.3 us
+  - GOOG day: load 0.027 s; matching 0.0174 s (0.0169-0.0183); ~4.51M orders/sec, ~8.08M ops/sec; order 0.1/0.2/0.4, cancel 0.1/0.1/0.3, modify 0.1/0.1/0.1 us (18 modifies only)
+  - INTC day: load 0.125 s; matching 0.0769 s (0.0739-0.0883); ~4.33M orders/sec, ~8.05M ops/sec; order 0.1/0.1/0.3, cancel 0.1/0.1/0.3, modify 0.1/0.1/0.3 us
+  - big.txt: load 0.217 s; matching 0.1625 s (0.1469-0.1703); ~5.05M orders/sec, ~6.15M ops/sec; order 0.1/0.3/0.6, cancel 0.1/0.5/0.7 us
+- AAPL 0.0108 s and big.txt 0.1625 s here vs 0.0112 s and 0.165 s on Dec 3: drift between sessions.
+- An earlier run in the same day (matching only, 5 rounds) gave SPY 0.1401 s and big.txt 0.1527 s; the table above is from one session with latencies.
+- Max values not recorded (vary widely between runs).
