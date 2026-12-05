@@ -68,6 +68,9 @@ TARGETS = [
     ("Gaps opened by execution: price keeps move", pick("gaps", "execution", "share_kept"), "pct"),
     ("Gaps opened by cancel: price keeps move", pick("gaps", "cancel", "share_kept"), "pct"),
     ("Mid std ratio 10 s / 1 s", lambda r: mid_ratio(r), "num"),
+    ("Price moves that reverse the previous move", pick("moves", "share_reversed"), "pct"),
+    ("After a move: qty at new best, advancing side", pick("moves", "adv_qty_median"), "num"),
+    ("After a move: qty at opposite best", pick("moves", "opp_qty_median"), "num"),
 ]
 
 FLOW = [
@@ -103,7 +106,7 @@ def run_sim(params, seed):
 
 
 def with_gaps(raw, r):
-    return {**r, "gaps": raw["flow"]["gaps"]}
+    return {**r, "gaps": raw["flow"]["gaps"], "moves": raw["flow"]["moves"]}
 
 
 def measure(args):

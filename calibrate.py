@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
+import bisect
 import csv
 import json
 import math
+from array import array
 import re
 import statistics
 import sys
@@ -23,6 +25,10 @@ LIFE_BINS_PER_DECADE = 20
 SPREAD_STATES = [("spread 1", 1, 1), ("spread 2+", 2, 1000000)]
 QUEUE_BUCKETS = [(0, 999), (1000, 1999), (2000, 3999), (4000, 7999), (8000, 2000000000)]
 MIN_LIFE_CELL = 100
+MOVE_DIST = [(0, 0), (1, 2), (3, 5), (6, 1000000)]
+MOVE_WINDOWS = [(0.0, 0.01), (0.01, 0.1), (0.1, 1.0)]
+PLACEBO_STEP = 1.0
+QUIET = 1.0
 PLACE_BUCKETS = [("improve", -1000000, -1), ("join", 0, 0), ("behind 1-2", 1, 2), ("behind 3-5", 3, 5), ("behind 6-20", 6, 20), ("behind 21+", 21, 1000000)]
 
 
@@ -187,6 +193,12 @@ class Flow:
         self.wide_place = {"emptied": Counter(), "other": Counter()}
         self.gap = None
         self.gaps = Counter()
+        self.last_mid = None
+        self.last_up = None
+        self.move_times = []
+        self.reversals = Counter()
+        self.adv_q = []
+        self.opp_q = []
 
     @staticmethod
     def spread_state(st):
@@ -233,12 +245,33 @@ class Flow:
         elif a0 is not None and (a1 is None or a1 > a0):
             self.emptied = -1
         if None in (b0, a0, b1, a1) or t < self.start:
-            return
+            return None
         if a0 - b0 == 1 and a1 - b1 >= 2:
             self.gap = (b0 + a0, "execution" if etype == 4 else "cancel")
         elif self.gap is not None and a1 - b1 == 1:
             self.gaps[(self.gap[1], b1 + a1 != self.gap[0])] += 1
             self.gap = None
+        if a1 - b1 != 1:
+            return None
+        m = a1 + b1
+        last = self.last_mid
+        self.last_mid = m
+        if last is None or m == last:
+            return None
+        up = m > last
+        if self.last_up is not None:
+            self.reversals[up != self.last_up] += 1
+        self.last_up = up
+        self.move_times.append(t)
+        self.adv_q.append(cur[3] if up else cur[5])
+        self.opp_q.append(cur[5] if up else cur[3])
+        return up
+
+    def quiet(self, t, st):
+        if st[0] is None or st[1] is None or st[1] - st[0] != 1 or t < self.start:
+            return False
+        last = self.move_times[-1] if self.move_times else self.start
+        return t - last >= QUIET
 
     def aggressor_start(self, t, direction, st):
         self.agg_bucket.append(self.queue_bucket(st[3] if direction == 1 else st[5]) if t >= self.start else None)
@@ -261,7 +294,70 @@ class Flow:
             total = kept + self.gaps[(cause, False)]
             gaps[cause] = {"episodes": total, "kept": kept, "share_kept": kept / total if total else None}
         wide = {k: {"orders": self.wide_side[k], "placement": sorted(self.wide_place[k].items())} for k in ("emptied", "other")}
-        return {"spread": spread, "queue": queue, "gaps": gaps, "wide": wide}
+        rev = self.reversals[True] + self.reversals[False]
+        moves = {
+            "count": len(self.move_times),
+            "share_reversed": self.reversals[True] / rev if rev else None,
+            "adv_qty_median": rank(sorted(self.adv_q), 0.5),
+            "opp_qty_median": rank(sorted(self.opp_q), 0.5),
+        }
+        return {"spread": spread, "queue": queue, "gaps": gaps, "wide": wide, "moves": moves}
+
+
+def dist_bucket(d):
+    return next(i for i, (lo, hi) in enumerate(MOVE_DIST) if lo <= d <= hi)
+
+
+def snapshot(orders, st, up):
+    bid, ask = st[0], st[1]
+    ids = array("q")
+    codes = array("b")
+    for oid, o in orders.items():
+        d = (bid - o[1]) if o[2] == 1 else (o[1] - ask)
+        toward = 0 if up is None else int((o[2] == -1) == up)
+        ids.append(oid)
+        codes.append(toward * len(MOVE_DIST) + dist_bucket(d))
+    return ids, codes
+
+
+def follow_rates(snaps, move_times, ends):
+    expo = Counter()
+    canc = Counter()
+    cohort = Counter()
+    inf = float("inf")
+    for t0, up, ids, codes in snaps:
+        kind = "placebo" if up is None else "move"
+        k = bisect.bisect_right(move_times, t0)
+        nxt = move_times[k] if k < len(move_times) else inf
+        bounds = [(t0 + a, min(t0 + b, nxt)) for a, b in MOVE_WINDOWS]
+        for oid, code in zip(ids, codes):
+            cohort[(kind, code)] += 1
+            et, cancelled = ends.get(oid, (inf, False))
+            for w, (lo, hi) in enumerate(bounds):
+                if hi <= lo or et <= lo:
+                    break
+                expo[(kind, code, w)] += min(et, hi) - lo
+                if et <= hi:
+                    if cancelled:
+                        canc[(kind, code, w)] += 1
+                    break
+    cells = []
+    nd = len(MOVE_DIST)
+    for toward in (1, 0):
+        for b, (dlo, dhi) in enumerate(MOVE_DIST):
+            code = toward * nd + b
+            for w, (wlo, whi) in enumerate(MOVE_WINDOWS):
+                e = expo[("move", code, w)]
+                c = canc[("move", code, w)]
+                be = expo[("placebo", b, w)]
+                bc = canc[("placebo", b, w)]
+                rate = c / e if e else None
+                base = bc / be if be else None
+                extra = max(0.0, rate - base) if rate is not None and base is not None else 0.0
+                cells.append({"side": "toward" if toward else "away", "dlo": dlo, "dhi": dhi, "wlo": wlo, "whi": whi,
+                              "orders": cohort[("move", code)], "exposure": e, "cancels": c, "rate": rate,
+                              "base_rate": base, "base_cancels": bc, "extra_rate": extra, "p_extra": 1 - math.exp(-extra * (whi - wlo))})
+    return cells
 
 
 def size_hist(sizes):
@@ -324,6 +420,9 @@ def measure(path, ticker, date, origin, end):
     with open(path, newline="") as f:
         exec_times = {row[0] for row in csv.reader(f) if row and row[1] in ("4", "5")}
     flow = Flow(origin + WARMUP, end, exec_times)
+    ends = {}
+    snaps = []
+    grid_t = origin + WARMUP
 
     with open(path, newline="") as f:
         for row in csv.reader(f):
@@ -337,6 +436,10 @@ def measure(path, ticker, date, origin, end):
             for w in windows.values():
                 w.hold(last_t, t, st)
             flow.hold(last_t, t, st)
+            while grid_t < t and grid_t < end:
+                if flow.quiet(grid_t, st):
+                    snaps.append((grid_t, None, *snapshot(orders, st, None)))
+                grid_t += PLACEBO_STEP
             last_t = t
             if etype == 1:
                 new_sizes.append(size)
@@ -377,6 +480,7 @@ def measure(path, ticker, date, origin, end):
                 if o[0] <= 0:
                     book.remove(o[2], o[1], cut)
                     del orders[oid]
+                    ends[oid] = (t, etype != 4)
                     if etype == 4:
                         fate["executed"] += 1
                     else:
@@ -389,7 +493,9 @@ def measure(path, ticker, date, origin, end):
                         o[4] = True
             prev = st
             st = book.state()
-            flow.transition(t, etype, prev, st)
+            up = flow.transition(t, etype, prev, st)
+            if up is not None:
+                snaps.append((t, up, *snapshot(orders, st, up)))
 
     while origin + len(mids) <= end:
         mids.append(None if st[0] is None or st[1] is None else (st[0] + st[1]) / 2)
@@ -429,7 +535,8 @@ def measure(path, ticker, date, origin, end):
         }
 
     a, b = pick(every), pick(after)
-    raw = {"new_sizes": new_sizes, "aggressor": aggressor, "lives": lives, "lives_by_place": lives_by_place, "flow": flow.summary(aggressor)}
+    raw = {"new_sizes": new_sizes, "aggressor": aggressor, "lives": lives, "lives_by_place": lives_by_place, "flow": flow.summary(aggressor),
+           "follow": follow_rates(snaps, flow.move_times, ends)}
     return raw, {
         "ticker": ticker,
         "date": date,
@@ -540,6 +647,8 @@ def params_text(r, raw):
         lines.append(f"wide_emptied_share {wide['emptied']['orders'] / total:.6f}")
         lines.append(hist_line("placement_wide_emptied", wide["emptied"]["placement"]))
         lines.append(hist_line("placement_wide_other", wide["other"]["placement"]))
+    for c in raw["follow"]:
+        lines.append(f"move_cancel {c['side']} {c['dlo']} {c['dhi']} {c['wlo']:g} {c['whi']:g} {c['extra_rate']:.6g}")
     for x in raw["flow"]["spread"]:
         if x["rate"] is not None and x["placement"]:
             lines.append(f"new_rate_spread {x['lo']} {x['hi']} {x['rate']:.6f}")
@@ -586,7 +695,7 @@ def main():
         print(f"{path.name} ...", flush=True)
         raw, r = calibrate(path)
         by_place.append((r["ticker"], place_lives(raw), life_cells(raw)))
-        flows.append((r["ticker"], raw["flow"]))
+        flows.append((r["ticker"], raw["flow"], raw["follow"]))
         out = OUT_DIR / f"{r['ticker']}.json"
         out.write_text(json.dumps(r, indent=1))
         print(f"  wrote {out.relative_to(ROOT)}")
@@ -657,7 +766,7 @@ def main():
             print(f"    {sname:10s} {place_label(lo, hi):10s} n={len(v):6d}  median {secs(rank(v, 0.5)):>9s}  mean {secs(sum(v) / len(v)) if v else '-':>9s}")
     print()
     print(f"State-dependent order flow after the {WARMUP:.0f} s warm-up (written to the .params files):")
-    for ticker, fl in flows:
+    for ticker, fl, _ in flows:
         print(f"  {ticker}: new limit orders per second of time in each spread state")
         for x in fl["spread"]:
             print(f"    {x['name']:10s} time {x['seconds']:8.1f} s  orders {x['new']:7d}  rate {fmt_num(x['rate'])}/s;"
@@ -669,7 +778,7 @@ def main():
                   f"  size median {rank(q['sizes'], 0.5)}  mean {fmt_num(sum(q['sizes']) / len(q['sizes']) if q['sizes'] else None, 0)}")
     print()
     print("New orders during a wide spread, by side relative to the side whose best level just emptied (written to the .params files):")
-    for ticker, fl in flows:
+    for ticker, fl, _ in flows:
         w = fl["wide"]
         total = w["emptied"]["orders"] + w["other"]["orders"]
         parts = []
@@ -682,6 +791,18 @@ def main():
         g = fl["gaps"]
         print(f"    gaps where the price kept the move: opened by execution {pc(g['execution']['share_kept'])} of {g['execution']['episodes']},"
               f" opened by cancel {pc(g['cancel']['share_kept'])} of {g['cancel']['episodes']}")
+    print()
+    print(f"Extra cancellation after a mid-price move at a 1-tick spread (baseline: the same distance, at moments with no move for {QUIET:g} s;"
+          " written to the .params files):")
+    for ticker, fl, follow in flows:
+        mv = fl["moves"]
+        print(f"  {ticker}: {mv['count']} moves, {pc(mv['share_reversed'])} reverse the previous move")
+        print(f"    {'side':6s} {'dist':>5s} {'window':>11s} {'orders':>7s} {'cancels':>7s} {'rate/s':>8s} {'base/s':>8s} {'x base':>7s} {'P(extra)':>8s}")
+        for c in follow:
+            dist = f"{c['dlo']}+" if c["dhi"] >= 1000000 else (str(c["dlo"]) if c["dlo"] == c["dhi"] else f"{c['dlo']}-{c['dhi']}")
+            win = f"{c['wlo'] * 1000:g}-{c['whi'] * 1000:g} ms"
+            ratio = f"{c['rate'] / c['base_rate']:.1f}" if c["rate"] is not None and c["base_rate"] else "-"
+            print(f"    {c['side']:6s} {dist:>5s} {win:>11s} {c['orders']:7d} {c['cancels']:7d} {fmt_num(c['rate'], 3):>8s} {fmt_num(c['base_rate'], 3):>8s} {ratio:>7s} {pc(c['p_extra']):>8s}")
     print()
     print("Effect of ignoring the first 60 s (all events -> after warm-up):")
     for r in res:

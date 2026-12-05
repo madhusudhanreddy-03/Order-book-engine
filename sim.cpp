@@ -5,7 +5,7 @@ using namespace std;
 const double warmup=300.0;
 const double open_time=34200.0;
 const long long start_price=3100;
-const double safety=1.5;
+const double safety=2.5;
 const int capacity_margin=1000;
 
 struct Hist{
@@ -23,6 +23,14 @@ struct LifeCell{
     long long lo;
     long long hi;
     Hist life;
+};
+struct MoveCancel{
+    bool toward;
+    long long lo;
+    long long hi;
+    double wlo;
+    double whi;
+    double rate;
 };
 struct RateBucket{
     long long lo;
@@ -44,6 +52,7 @@ struct Params{
     double wide_emptied_share=-1;
     Hist placement_wide_emptied;
     Hist placement_wide_other;
+    vector<MoveCancel>move_cancel;
 };
 mt19937_64 rng;
 [[noreturn]] void fail(const string &msg){
@@ -109,6 +118,24 @@ bool read_life_cell(istream &in,Params &p){
         }
     }
     p.life_cells.push_back(c);
+    return true;
+}
+bool read_move_cancel(istream &in,Params &p){
+    string side;
+    MoveCancel c;
+    if(!(in>>side>>c.lo>>c.hi>>c.wlo>>c.whi>>c.rate)){
+        return false;
+    }
+    if((side!="toward" and side!="away") or c.lo>c.hi or !(c.wlo>=0) or !(c.whi>c.wlo) or !isfinite(c.whi) or !(c.rate>=0) or !isfinite(c.rate)){
+        return false;
+    }
+    c.toward=side=="toward";
+    for(auto &x:p.move_cancel){
+        if(x.toward==c.toward and c.lo<=x.hi and x.lo<=c.hi and c.wlo<x.whi and x.wlo<c.whi){
+            return false;
+        }
+    }
+    p.move_cancel.push_back(c);
     return true;
 }
 bool read_share(istream &in,double &share){
@@ -217,6 +244,9 @@ Params read_params(const string &path){
         else if(name=="placement_wide_other"){
             ok=read_hist(in,p.placement_wide_other,-max_ticks);
         }
+        else if(name=="move_cancel"){
+            ok=read_move_cancel(in,p);
+        }
         else if(name=="new_rate_spread"){
             ok=read_bucket_rate(in,p.new_by_spread);
         }
@@ -243,6 +273,9 @@ Params read_params(const string &path){
     if(wide_parts!=0 and wide_parts!=3){
         fail("need all or none of wide_emptied_share, placement_wide_emptied, placement_wide_other in "+path);
     }
+    sort(p.move_cancel.begin(),p.move_cancel.end(),[](const MoveCancel &a,const MoveCancel &b){
+        return make_tuple(a.toward,a.lo,a.wlo)<make_tuple(b.toward,b.lo,b.wlo);
+    });
     for(auto &b:p.new_by_spread){
         if(b.rate<0){
             fail("placement_spread "+to_string(b.lo)+" "+to_string(b.hi)+" has no new_rate_spread in "+path);
@@ -367,6 +400,57 @@ int main(int argc,char**argv){
         next_aggressive=now+exponential(rate_buy+rate_sell);
     };
     redraw(0);
+    vector<int>live;
+    vector<int>live_pos(capacity+1,-1);
+    auto live_add=[&](int id){
+        live_pos[id]=live.size();
+        live.push_back(id);
+    };
+    auto live_remove=[&](int id){
+        int i=live_pos[id];
+        int last=live.back();
+        live[i]=last;
+        live_pos[last]=i;
+        live.pop_back();
+        live_pos[id]=-1;
+    };
+    priority_queue<tuple<double,int,long long>,vector<tuple<double,int,long long>>,greater<tuple<double,int,long long>>>extra;
+    long long last_mid=-1;
+    long long moves=0;
+    long long examined=0;
+    long long extra_scheduled=0;
+    long long extra_cancels=0;
+    auto check_move=[&](double now){
+        long long bid=ob.best_bid();
+        long long ask=ob.best_ask();
+        if(bid==OrderBook::none or ask==OrderBook::none or ask-bid!=1){
+            return;
+        }
+        long long m=bid+ask;
+        if(last_mid!=-1 and m!=last_mid){
+            moves++;
+            bool up=m>last_mid;
+            for(int i=0;i<(int)live.size() and !p.move_cancel.empty();i++){
+                int id=live[i];
+                bool buy=order_buy[id];
+                bool toward=up?!buy:buy;
+                long long d=buy?bid-order_price[id]:order_price[id]-ask;
+                examined++;
+                for(auto &c:p.move_cancel){
+                    if(c.toward!=toward or d<c.lo or d>c.hi or c.rate<=0){
+                        continue;
+                    }
+                    double prob=1-exp(-c.rate*(c.whi-c.wlo));
+                    if(uniform01()<prob){
+                        extra.push({now+c.wlo-log(1-uniform01()*prob)/c.rate,id,moves});
+                        extra_scheduled++;
+                        break;
+                    }
+                }
+            }
+        }
+        last_mid=m;
+    };
     int next_id=1;
     long long cancel_commands=0;
     long long limit_orders=0;
@@ -376,15 +460,33 @@ int main(int argc,char**argv){
         if(!cancels.empty()){
             next_cancel=cancels.top().first;
         }
-        double t=min(next_new,min(next_aggressive,next_cancel));
+        while(!extra.empty() and get<2>(extra.top())!=moves){
+            extra.pop();
+        }
+        double next_extra=INFINITY;
+        if(!extra.empty()){
+            next_extra=get<0>(extra.top());
+        }
+        double t=min(min(next_new,next_aggressive),min(next_cancel,next_extra));
         if(t>=end_time){
             break;
         }
         bool record=t>=warmup;
         double stamp=open_time+(t-warmup);
-        if(t==next_cancel){
-            int id=cancels.top().second;
-            cancels.pop();
+        if(t==next_cancel or t==next_extra){
+            int id=0;
+            if(t==next_cancel){
+                id=cancels.top().second;
+                cancels.pop();
+            }
+            else{
+                id=get<1>(extra.top());
+                extra.pop();
+                if(remaining[id]==0){
+                    continue;
+                }
+                extra_cancels++;
+            }
             cancel_commands++;
             orders<<"CANCEL "<<id<<'\n';
             long long b0=ob.best_bid();
@@ -395,7 +497,9 @@ int main(int argc,char**argv){
                 }
                 remaining[id]=0;
                 resting--;
+                live_remove(id);
                 track(b0,a0);
+                check_move(t);
                 redraw(t);
             }
             continue;
@@ -487,6 +591,7 @@ int main(int argc,char**argv){
             remaining[rid]-=x.quantity;
             if(remaining[rid]==0){
                 resting--;
+                live_remove(rid);
             }
             trades<<"TRADE buy #"<<x.buyOrderId<<" sell #"<<x.sellOrderId<<" "<<x.quantity<<" @ "<<formatPrice(x.price)<<'\n';
             if(record){
@@ -499,6 +604,7 @@ int main(int argc,char**argv){
                 order_price[o.id]=o.price;
                 order_buy[o.id]=buy;
                 resting++;
+                live_add(o.id);
                 if(record){
                     message(stamp,1,o.id,remaining[o.id],o.price,buy);
                 }
@@ -508,6 +614,7 @@ int main(int argc,char**argv){
             }
         }
         track(bid,ask);
+        check_move(t);
         redraw(t);
     }
     orders.close();
@@ -518,5 +625,6 @@ int main(int argc,char**argv){
     }
     cerr<<"sim: "<<next_id-1<<" orders, "<<cancel_commands<<" cancels, "<<ob.trades().size()<<" trades, "<<resting<<" resting at end, capacity "<<capacity<<" orders\n";
     cerr<<"sim: "<<moved_to_best<<" of "<<limit_orders<<" limit orders would have crossed and were placed at their own best ("<<fixed<<setprecision(3)<<(limit_orders?100.0*moved_to_best/limit_orders:0.0)<<"%)\n";
+    cerr<<"sim: "<<moves<<" mid-price moves, "<<examined<<" resting orders examined ("<<setprecision(1)<<(moves?(double)examined/moves:0.0)<<" per move), "<<extra_scheduled<<" extra cancels scheduled, "<<extra_cancels<<" carried out\n";
     return 0;
 }
