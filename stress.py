@@ -6,6 +6,8 @@ Usage: python stress.py [seeds] [lines]    (defaults: 1000 seeds, 300 lines)
 Python 3 standard library only. Build first with CMake (see README.md).
 Only stdout is compared; the timing lines on stderr are ignored.
 On the first mismatch the input is saved to fail_input.txt.
+A program that exits non-zero or crashes (for example a sanitizer error) also
+stops the run; its stderr is printed.
 """
 import os
 import subprocess
@@ -29,13 +31,25 @@ def find_exe(name):
 
 
 def run(exe, args=(), stdin=b""):
-    """Run exe and return its stdout as bytes, or None on timeout."""
+    """Run exe and return its CompletedProcess, or None on timeout."""
     try:
         return subprocess.run([str(exe), *args], input=stdin,
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              timeout=TIMEOUT).stdout
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=TIMEOUT)
     except subprocess.TimeoutExpired:
         return None
+
+
+def describe_exit(code):
+    """Describe a non-zero return code: a negative one means a POSIX signal."""
+    return f"killed by signal {-code}" if code < 0 else f"exit code {code}"
+
+
+def report_failed_exit(exe, result, seed, saved):
+    where = " (input saved to fail_input.txt)" if saved else ""
+    print(f"ERROR: {exe.name} {describe_exit(result.returncode)} at seed {seed}{where}")
+    for line in split_lines(result.stderr):
+        print("  stderr: " + line.decode("utf-8", errors="replace"))
 
 
 def split_lines(data):
@@ -76,10 +90,14 @@ def main():
     gen = find_exe("gen")
 
     for seed in range(1, runs + 1):
-        inp = run(gen, [str(seed), str(lines)])
-        if inp is None:
+        g = run(gen, [str(seed), str(lines)])
+        if g is None:
             print(f"TIMEOUT: {gen.name} at seed {seed}")
             return 1
+        if g.returncode != 0:
+            report_failed_exit(gen, g, seed, saved=False)
+            return 1
+        inp = g.stdout
         a = run(ob, stdin=inp)
         b = run(brute, stdin=inp)
         if a is None or b is None:
@@ -87,7 +105,12 @@ def main():
             slow = ob.name if a is None else brute.name
             print(f"TIMEOUT: {slow} at seed {seed} (input saved to fail_input.txt)")
             return 1
-        a_lines, b_lines = split_lines(a), split_lines(b)
+        for exe, result in ((ob, a), (brute, b)):
+            if result.returncode != 0:
+                FAIL_FILE.write_bytes(inp)
+                report_failed_exit(exe, result, seed, saved=True)
+                return 1
+        a_lines, b_lines = split_lines(a.stdout), split_lines(b.stdout)
         if a_lines != b_lines:
             FAIL_FILE.write_bytes(inp)
             print(f"MISMATCH at seed {seed} (input saved to fail_input.txt)")

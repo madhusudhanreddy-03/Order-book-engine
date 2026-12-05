@@ -3,6 +3,8 @@
 
 Python 3 standard library only. Build first with CMake (see README.md).
 Only stdout is compared; the timing lines on stderr are ignored.
+A test also fails if ob exits non-zero or crashes (for example a sanitizer
+error); its stderr is then printed.
 """
 import os
 import subprocess
@@ -46,6 +48,16 @@ def show(line):
     return "<no line>" if line is None else repr(line.decode("utf-8", errors="replace"))
 
 
+def describe_exit(code):
+    """Describe a non-zero return code: a negative one means a POSIX signal."""
+    return f"killed by signal {-code}" if code < 0 else f"exit code {code}"
+
+
+def print_stderr(data):
+    for line in split_lines(data):
+        print("  stderr: " + line.decode("utf-8", errors="replace"))
+
+
 def main():
     ob = find_exe("ob")
     tests = sorted((ROOT / "tests").glob("*.txt"))
@@ -58,10 +70,15 @@ def main():
             continue
         try:
             result = subprocess.run([str(ob)], input=test.read_bytes(),
-                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     timeout=TIMEOUT)
         except subprocess.TimeoutExpired:
             print(f"FAIL {test.name} (timed out after {TIMEOUT}s)")
+            failed += 1
+            continue
+        if result.returncode != 0:
+            print(f"FAIL {test.name} ({ob.name} {describe_exit(result.returncode)})")
+            print_stderr(result.stderr)
             failed += 1
             continue
         expected = split_lines(exp_file.read_bytes())

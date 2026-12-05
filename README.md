@@ -185,7 +185,7 @@ python run_tests.py   # fixed tests
 python stress.py      # random stress test
 ```
 
-Both scripts also run automatically on every push: GitHub Actions builds the project on Linux and runs them (see `.github/workflows/ci.yml`).
+Both scripts also run automatically on every push: GitHub Actions builds the project on Linux and runs them (see `.github/workflows/ci.yml`). A second CI job builds with AddressSanitizer and UndefinedBehaviorSanitizer and runs the fixed tests and 200 stress-test seeds under them, so memory errors, leaks and undefined behaviour fail the build.
 
 On Windows, `run_tests.ps1` and `stress.ps1` are an alternative that compiles with g++ directly and runs the same tests.
 

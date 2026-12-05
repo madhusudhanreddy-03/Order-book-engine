@@ -30,3 +30,37 @@ jobs:
 
       - name: Run random stress test
         run: python3 stress.py
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      UBSAN_OPTIONS: print_stacktrace=1
+      ASAN_OPTIONS: detect_leaks=1
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Show tool versions
+        run: |
+          g++ --version
+          cmake --version
+          python3 --version
+
+      # Sanitizer flags go on the command line so CMakeLists.txt stays at
+      # -std=c++17 -O2 -Wall; CMake appends those after CMAKE_CXX_FLAGS.
+      - name: Configure with AddressSanitizer and UndefinedBehaviorSanitizer
+        run: >
+          cmake -S . -B build
+          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -g"
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -g"
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Run fixed tests
+        run: python3 run_tests.py
+
+      # Fewer seeds than the plain job: sanitized programs run slower.
+      - name: Run random stress test
+        run: python3 stress.py 200
