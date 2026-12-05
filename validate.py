@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""validate.py <TICKER> <seeds>: compare the simulator with the real data.
+"""validate.py <TICKER> <seeds> [label]: compare the simulator with the real data.
 
 Runs build/sim with data/calib/<TICKER>.params for seeds 1..N over 3600
 simulated seconds, measures every <prefix>_message.csv with the same code
 calibrate.py uses on the real LOBSTER file, and prints each target statistic
 for the real data next to the simulated mean +- standard error across seeds.
-Outputs go in data/sim/ (git-ignored).
+Outputs go in data/sim/ (git-ignored). With a label, the table is also
+written to data/sim/validation_<TICKER>_<label>.txt.
 """
 import json
 import math
@@ -114,18 +115,24 @@ def table(title, rows, real, sims):
             diff = "+" + diff
         out.append([label, fmt(rv, kind), f"{fmt(m, kind)} +- {fmt(se, kind)}", diff])
     widths = [max(len(row[i]) for row in out) for i in range(len(out[0]))]
+    lines = []
     for i, row in enumerate(out):
-        print("  ".join(c.ljust(widths[j]) if j == 0 else c.rjust(widths[j]) for j, c in enumerate(row)))
+        lines.append("  ".join(c.ljust(widths[j]) if j == 0 else c.rjust(widths[j]) for j, c in enumerate(row)))
         if i == 0:
-            print("  ".join("-" * w for w in widths))
+            lines.append("  ".join("-" * w for w in widths))
+    return lines
 
 
 def main():
-    if len(sys.argv) != 3 or not sys.argv[2].isdigit() or int(sys.argv[2]) < 1:
-        print("usage: python validate.py <TICKER> <seeds>")
+    if len(sys.argv) not in (3, 4) or not sys.argv[2].isdigit() or int(sys.argv[2]) < 1:
+        print("usage: python validate.py <TICKER> <seeds> [label]")
         sys.exit(1)
     ticker = sys.argv[1]
     seeds = int(sys.argv[2])
+    label = sys.argv[3] if len(sys.argv) == 4 else None
+    if label is not None and not all(c.isalnum() or c in "-_." for c in label):
+        print("label may only contain letters, digits, '-', '_' and '.'")
+        sys.exit(1)
     params = CALIB / f"{ticker}.params"
     real_json = CALIB / f"{ticker}.json"
     for f in (params, real_json):
@@ -142,12 +149,18 @@ def main():
     print("Measuring the simulated message files ...", flush=True)
     with ProcessPoolExecutor() as ex:
         sims = list(ex.map(measure, [(p, ticker) for p in prefixes]))
+    name = f" ({label})" if label else ""
+    lines = [f"{ticker}{name}: real {real['source']} vs {seeds} simulated hours (after calibrate.py's {calibrate.WARMUP:.0f} s warm-up)", ""]
+    lines += table("Target statistic", TARGETS, real, sims)
+    lines.append("")
+    lines += table("Order flow (inputs, for reference)", FLOW, real, sims)
+    text = "\n".join(lines) + "\n"
     print()
-    print(f"{ticker}: real {real['source']} vs {seeds} simulated hours (after calibrate.py's {calibrate.WARMUP:.0f} s warm-up)")
-    print()
-    table("Target statistic", TARGETS, real, sims)
-    print()
-    table("Order flow (inputs, for reference)", FLOW, real, sims)
+    print(text, end="")
+    if label:
+        out = OUT / f"validation_{ticker}_{label}.txt"
+        out.write_text(text)
+        print(f"\nwrote {out.relative_to(ROOT)}")
 
 
 if __name__ == "__main__":

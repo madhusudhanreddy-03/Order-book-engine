@@ -20,6 +20,9 @@ PLACE_MAX = 50
 SIZE_BUCKETS = [(1, 9), (10, 49), (50, 99), (100, 199), (200, 499), (500, 999), (1000, 4999), (5000, None)]
 LIFE_EDGES = [0.0] + [10 ** (k / 2) for k in range(-10, 9)] + [None]
 LIFE_BINS_PER_DECADE = 20
+SPREAD_STATES = [("spread 1", 1, 1), ("spread 2+", 2, 1000000)]
+QUEUE_BUCKETS = [(0, 999), (1000, 1999), (2000, 3999), (4000, 7999), (8000, 2000000000)]
+PLACE_BUCKETS = [("improve", -1000000, -1), ("join", 0, 0), ("behind 1-2", 1, 2), ("behind 3-5", 3, 5), ("behind 6-20", 6, 20), ("behind 21+", 21, 1000000)]
 
 
 class Book(convert_lobster.BookShape):
@@ -167,6 +170,68 @@ class Window:
         }
 
 
+class Flow:
+    def __init__(self, start, end, exec_times):
+        self.start = start
+        self.end = end
+        self.exec_times = exec_times
+        self.spread_time = Counter()
+        self.new = Counter()
+        self.new_no_exec = Counter()
+        self.place = {name: Counter() for name, _, _ in SPREAD_STATES}
+        self.queue_time = Counter()
+        self.agg_bucket = []
+
+    @staticmethod
+    def spread_state(st):
+        bid, ask = st[0], st[1]
+        sp = max(ask - bid, 1) if bid is not None and ask is not None else 1000000
+        return next(name for name, lo, hi in SPREAD_STATES if lo <= sp <= hi)
+
+    @staticmethod
+    def queue_bucket(q):
+        return next(i for i, (lo, hi) in enumerate(QUEUE_BUCKETS) if lo <= q <= hi)
+
+    def hold(self, t0, t1, st):
+        a = max(t0, self.start)
+        b = min(t1, self.end)
+        if b <= a:
+            return
+        self.spread_time[self.spread_state(st)] += b - a
+        self.queue_time[self.queue_bucket(st[3])] += b - a
+        self.queue_time[self.queue_bucket(st[5])] += b - a
+
+    def new_order(self, t, stamp, direction, ticks, st):
+        if t < self.start:
+            return
+        name = self.spread_state(st)
+        self.new[name] += 1
+        if stamp not in self.exec_times:
+            self.new_no_exec[name] += 1
+        same = st[0] if direction == 1 else st[1]
+        if same is not None:
+            d = (same - ticks) if direction == 1 else (ticks - same)
+            if PLACE_MIN <= d <= PLACE_MAX:
+                self.place[name][d] += 1
+
+    def aggressor_start(self, t, direction, st):
+        self.agg_bucket.append(self.queue_bucket(st[3] if direction == 1 else st[5]) if t >= self.start else None)
+
+    def summary(self, aggressor):
+        spread = []
+        for name, lo, hi in SPREAD_STATES:
+            tm = self.spread_time[name]
+            spread.append({"name": name, "lo": lo, "hi": hi, "seconds": tm, "new": self.new[name], "new_no_exec": self.new_no_exec[name],
+                           "rate": self.new[name] / tm if tm else None, "rate_no_exec": self.new_no_exec[name] / tm if tm else None,
+                           "placement": sorted(self.place[name].items())})
+        queue = []
+        for i, (lo, hi) in enumerate(QUEUE_BUCKETS):
+            sizes = sorted(a for a, b in zip(aggressor, self.agg_bucket) if b == i)
+            tm = self.queue_time[i]
+            queue.append({"lo": lo, "hi": hi, "seconds": tm, "count": len(sizes), "rate": len(sizes) / tm if tm else None, "sizes": sizes})
+        return {"spread": spread, "queue": queue}
+
+
 def size_hist(sizes):
     c = Counter(sizes)
     n = len(sizes)
@@ -219,10 +284,14 @@ def measure(path, ticker, date, origin, end):
     aggressor = []
     last_exec = None
     lives = []
+    lives_by_place = []
     fate = Counter()
     mids = []
     st = book.state()
     last_t = origin
+    with open(path, newline="") as f:
+        exec_times = {row[0] for row in csv.reader(f) if row and row[1] in ("4", "5")}
+    flow = Flow(origin + WARMUP, end, exec_times)
 
     with open(path, newline="") as f:
         for row in csv.reader(f):
@@ -235,6 +304,7 @@ def measure(path, ticker, date, origin, end):
                 mids.append(None if st[0] is None or st[1] is None else (st[0] + st[1]) / 2)
             for w in windows.values():
                 w.hold(last_t, t, st)
+            flow.hold(last_t, t, st)
             last_t = t
             if etype == 1:
                 new_sizes.append(size)
@@ -245,6 +315,7 @@ def measure(path, ticker, date, origin, end):
                     aggressor[-1] += size
                 else:
                     aggressor.append(size)
+                    flow.aggressor_start(t, direction, st)
                 last_exec = key
             else:
                 last_exec = None
@@ -259,7 +330,10 @@ def measure(path, ticker, date, origin, end):
             if etype == 1:
                 for w in windows.values():
                     w.placement(t, direction, ticks, st)
-                orders[oid] = [size, ticks, direction, t, False]
+                flow.new_order(t, row[0], direction, ticks, st)
+                same = st[0] if direction == 1 else st[1]
+                dist = None if same is None else ((same - ticks) if direction == 1 else (ticks - same))
+                orders[oid] = [size, ticks, direction, t, False, dist]
                 book.add(direction, ticks, size)
             else:
                 o = orders[oid]
@@ -276,6 +350,7 @@ def measure(path, ticker, date, origin, end):
                     else:
                         fate["cancelled_after_partial_fill" if o[4] else "cancelled"] += 1
                         lives.append(t - o[3])
+                        lives_by_place.append((o[5], t - o[3]))
                 else:
                     book.reduce(o[2], o[1], cut)
                     if etype == 4:
@@ -286,6 +361,7 @@ def measure(path, ticker, date, origin, end):
         mids.append(None if st[0] is None or st[1] is None else (st[0] + st[1]) / 2)
     for w in windows.values():
         w.hold(last_t, end, st)
+    flow.hold(last_t, end, st)
 
     total = sum(types.values())
     cancels = types[2] + types[3]
@@ -319,7 +395,7 @@ def measure(path, ticker, date, origin, end):
         }
 
     a, b = pick(every), pick(after)
-    raw = {"new_sizes": new_sizes, "aggressor": aggressor, "lives": lives}
+    raw = {"new_sizes": new_sizes, "aggressor": aggressor, "lives": lives, "lives_by_place": lives_by_place, "flow": flow.summary(aggressor)}
     return raw, {
         "ticker": ticker,
         "date": date,
@@ -376,6 +452,10 @@ def life_pairs(lives):
     return pairs
 
 
+def place_lives(raw):
+    return [(name, lo, hi, sorted(x for d, x in raw["lives_by_place"] if d is not None and lo <= d <= hi)) for name, lo, hi in PLACE_BUCKETS]
+
+
 def params_text(r, raw):
     window = r["window_seconds"]
     h = r["placement"]["histogram"]
@@ -388,6 +468,17 @@ def params_text(r, raw):
         hist_line("aggressive_size", sorted(Counter(raw["aggressor"]).items())),
         hist_line("cancel_life", life_pairs(raw["lives"])),
     ]
+    for _, lo, hi, v in place_lives(raw):
+        if v:
+            lines.append(hist_line(f"cancel_life_place {lo} {hi}", life_pairs(v)))
+    for x in raw["flow"]["spread"]:
+        if x["rate"] is not None and x["placement"]:
+            lines.append(f"new_rate_spread {x['lo']} {x['hi']} {x['rate']:.6f}")
+            lines.append(hist_line(f"placement_spread {x['lo']} {x['hi']}", x["placement"]))
+    for q in raw["flow"]["queue"]:
+        if q["rate"] is not None and q["sizes"]:
+            lines.append(f"aggressive_rate_queue {q['lo']} {q['hi']} {q['rate']:.6f}")
+            lines.append(hist_line(f"aggressive_size_queue {q['lo']} {q['hi']}", sorted(Counter(q["sizes"]).items())))
     return "\n".join(lines) + "\n"
 
 
@@ -420,9 +511,13 @@ def main():
         sys.exit(1)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     res = []
+    by_place = []
+    flows = []
     for path in files:
         print(f"{path.name} ...", flush=True)
         raw, r = calibrate(path)
+        by_place.append((r["ticker"], place_lives(raw)))
+        flows.append((r["ticker"], raw["flow"]))
         out = OUT_DIR / f"{r['ticker']}.json"
         out.write_text(json.dumps(r, indent=1))
         print(f"  wrote {out.relative_to(ROOT)}")
@@ -481,6 +576,22 @@ def main():
         print("  ".join(c.ljust(widths[j]) if j == 0 else c.rjust(widths[j]) for j, c in enumerate(row)))
         if i == 0:
             print("  ".join("-" * w for w in widths))
+    print()
+    print("Cancel lifetime by placement at entry (cancelled orders only; written to the .params files):")
+    for ticker, buckets in by_place:
+        print(f"  {ticker}: " + "; ".join(f"{name} n={len(v)} median {secs(rank(v, 0.5))} mean {secs(sum(v) / len(v)) if v else '-'}" for name, _, _, v in buckets))
+    print()
+    print(f"State-dependent order flow after the {WARMUP:.0f} s warm-up (written to the .params files):")
+    for ticker, fl in flows:
+        print(f"  {ticker}: new limit orders per second of time in each spread state")
+        for x in fl["spread"]:
+            print(f"    {x['name']:10s} time {x['seconds']:8.1f} s  orders {x['new']:7d}  rate {fmt_num(x['rate'])}/s;"
+                  f" without orders sharing a timestamp with an execution: {x['new_no_exec']:7d}, rate {fmt_num(x['rate_no_exec'])}/s")
+        print(f"  {ticker}: aggressive orders per second per side, by quantity resting at the best price they hit")
+        for q in fl["queue"]:
+            label = f"{q['lo']}+" if q["hi"] >= 2000000000 else f"{q['lo']}-{q['hi']}"
+            print(f"    {label:10s} side-time {q['seconds']:7.1f} s  orders {q['count']:5d}  rate {fmt_num(q['rate'], 4)}/s"
+                  f"  size median {rank(q['sizes'], 0.5)}  mean {fmt_num(sum(q['sizes']) / len(q['sizes']) if q['sizes'] else None, 0)}")
     print()
     print("Effect of ignoring the first 60 s (all events -> after warm-up):")
     for r in res:

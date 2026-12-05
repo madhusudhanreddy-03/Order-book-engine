@@ -31,6 +31,9 @@ jobs:
       - name: Run random stress test
         run: python3 stress.py
 
+      - name: Run simulator check against both engines
+        run: python3 sim_check.py
+
   sanitizers:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -64,3 +67,6 @@ jobs:
       # Fewer seeds than the plain job: sanitized programs run slower.
       - name: Run random stress test
         run: python3 stress.py 200
+
+      - name: Run simulator check against both engines
+        run: python3 sim_check.py

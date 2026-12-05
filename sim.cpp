@@ -5,12 +5,23 @@ using namespace std;
 const double warmup=300.0;
 const double open_time=34200.0;
 const long long start_price=3100;
-const double safety=1.5;
+const double safety=3.0;
 const int capacity_margin=1000;
 
 struct Hist{
     vector<double>value;
     vector<double>cum;
+};
+struct LifeBucket{
+    long long lo;
+    long long hi;
+    Hist life;
+};
+struct RateBucket{
+    long long lo;
+    long long hi;
+    double rate=-1;
+    Hist hist;
 };
 struct Params{
     double new_rate=-1;
@@ -19,6 +30,9 @@ struct Params{
     Hist new_size;
     Hist aggressive_size;
     Hist cancel_life;
+    vector<LifeBucket>life_by_place;
+    vector<RateBucket>new_by_spread;
+    vector<RateBucket>aggressive_by_queue;
 };
 mt19937_64 rng;
 [[noreturn]] void fail(const string &msg){
@@ -60,6 +74,66 @@ bool read_hist(istream &in,Hist &h,double min_value){
     }
     return total>0;
 }
+bool read_life_bucket(istream &in,Params &p){
+    LifeBucket b;
+    if(!(in>>b.lo>>b.hi) or b.lo>b.hi or !read_hist(in,b.life,0)){
+        return false;
+    }
+    for(auto &x:p.life_by_place){
+        if(b.lo<=x.hi and x.lo<=b.hi){
+            return false;
+        }
+    }
+    p.life_by_place.push_back(b);
+    return true;
+}
+const Hist &life_hist(const Params &p,long long d){
+    for(auto &b:p.life_by_place){
+        if(d>=b.lo and d<=b.hi){
+            return b.life;
+        }
+    }
+    return p.cancel_life;
+}
+RateBucket *find_bucket(istream &in,vector<RateBucket>&v){
+    long long lo=0;
+    long long hi=0;
+    if(!(in>>lo>>hi) or lo>hi){
+        return nullptr;
+    }
+    for(auto &b:v){
+        if(b.lo==lo and b.hi==hi){
+            return &b;
+        }
+        if(lo<=b.hi and b.lo<=hi){
+            return nullptr;
+        }
+    }
+    v.push_back(RateBucket{lo,hi,-1,Hist{}});
+    return &v.back();
+}
+bool read_bucket_rate(istream &in,vector<RateBucket>&v){
+    RateBucket *b=find_bucket(in,v);
+    if(b==nullptr or b->rate>=0){
+        return false;
+    }
+    return (bool)(in>>b->rate) and b->rate>=0 and isfinite(b->rate);
+}
+bool read_bucket_hist(istream &in,vector<RateBucket>&v,double min_value){
+    RateBucket *b=find_bucket(in,v);
+    if(b==nullptr){
+        return false;
+    }
+    return read_hist(in,b->hist,min_value);
+}
+const RateBucket *lookup(const vector<RateBucket>&v,long long x){
+    for(auto &b:v){
+        if(x>=b.lo and x<=b.hi){
+            return &b;
+        }
+    }
+    return nullptr;
+}
 bool read_rate(istream &in,double &rate){
     if(rate>=0){
         return false;
@@ -93,6 +167,21 @@ Params read_params(const string &path){
         else if(name=="cancel_life"){
             ok=read_hist(in,p.cancel_life,0);
         }
+        else if(name=="cancel_life_place"){
+            ok=read_life_bucket(in,p);
+        }
+        else if(name=="new_rate_spread"){
+            ok=read_bucket_rate(in,p.new_by_spread);
+        }
+        else if(name=="placement_spread"){
+            ok=read_bucket_hist(in,p.new_by_spread,-max_ticks);
+        }
+        else if(name=="aggressive_rate_queue"){
+            ok=read_bucket_rate(in,p.aggressive_by_queue);
+        }
+        else if(name=="aggressive_size_queue"){
+            ok=read_bucket_hist(in,p.aggressive_by_queue,1);
+        }
         else{
             fail("unknown parameter '"+name+"' in "+path);
         }
@@ -102,6 +191,16 @@ Params read_params(const string &path){
     }
     if(p.new_rate<0 or p.aggressive_rate<0 or p.placement.value.empty() or p.new_size.value.empty() or p.aggressive_size.value.empty() or p.cancel_life.value.empty()){
         fail("missing parameter in "+path+" (need new_rate, aggressive_rate, placement, new_size, aggressive_size, cancel_life)");
+    }
+    for(auto &b:p.new_by_spread){
+        if(b.rate<0){
+            fail("placement_spread "+to_string(b.lo)+" "+to_string(b.hi)+" has no new_rate_spread in "+path);
+        }
+    }
+    for(auto &b:p.aggressive_by_queue){
+        if(b.rate<0){
+            fail("aggressive_size_queue "+to_string(b.lo)+" "+to_string(b.hi)+" has no aggressive_rate_queue in "+path);
+        }
     }
     return p;
 }
@@ -159,10 +258,50 @@ int main(int argc,char**argv){
         messages<<stamp<<','<<type<<','<<id<<','<<size<<','<<price*100<<','<<(buy?1:-1)<<'\n';
     };
     priority_queue<pair<double,int>,vector<pair<double,int>>,greater<pair<double,int>>>cancels;
-    double next_new=exponential(p.new_rate);
-    double next_aggressive=exponential(p.aggressive_rate);
+    double next_new=INFINITY;
+    double next_aggressive=INFINITY;
+    double rate_buy=0;
+    double rate_sell=0;
+    auto opposite_queue=[&](bool buy){
+        if(buy){
+            long long ask=ob.best_ask();
+            return ask==OrderBook::none?0LL:ob.quantity_at(Side::Sell,ask);
+        }
+        long long bid=ob.best_bid();
+        return bid==OrderBook::none?0LL:ob.quantity_at(Side::Buy,bid);
+    };
+    auto queue_rate=[&](long long q){
+        const RateBucket *b=lookup(p.aggressive_by_queue,q);
+        if(b==nullptr){
+            return p.aggressive_rate/2;
+        }
+        return b->rate;
+    };
+    auto spread_bucket=[&](){
+        long long bid=ob.best_bid();
+        long long ask=ob.best_ask();
+        long long spread=max_ticks;
+        if(bid!=OrderBook::none and ask!=OrderBook::none){
+            spread=max(1LL,ask-bid);
+        }
+        return lookup(p.new_by_spread,spread);
+    };
+    auto redraw=[&](double now){
+        const RateBucket *b=spread_bucket();
+        double rate_new=p.new_rate;
+        if(b!=nullptr){
+            rate_new=b->rate;
+        }
+        rate_buy=queue_rate(opposite_queue(true));
+        rate_sell=queue_rate(opposite_queue(false));
+        next_new=now+exponential(rate_new);
+        next_aggressive=now+exponential(rate_buy+rate_sell);
+    };
+    redraw(0);
     int next_id=1;
     long long cancel_commands=0;
+    long long limit_orders=0;
+    long long moved_to_best=0;
     while(true){
         double next_cancel=INFINITY;
         if(!cancels.empty()){
@@ -185,33 +324,38 @@ int main(int argc,char**argv){
                 }
                 remaining[id]=0;
                 resting--;
+                redraw(t);
             }
             continue;
         }
         bool market=t!=next_new;
-        if(market){
-            next_aggressive+=exponential(p.aggressive_rate);
-        }
-        else{
-            next_new+=exponential(p.new_rate);
-        }
         if(next_id>capacity){
             fail("order #"+to_string(next_id)+" would exceed the order book capacity of "+to_string(capacity)+" orders (expected "+to_string((long long)expected)+"); raise the safety factor");
         }
         if(ob.trades().size()+resting+1>max_trades){
             fail("the next order could exceed the trade capacity of "+to_string(max_trades)+" trades");
         }
-        bool buy=uniform01()<0.5;
+        bool buy=false;
+        if(market){
+            buy=uniform01()*(rate_buy+rate_sell)<rate_buy;
+        }
+        else{
+            buy=uniform01()<0.5;
+        }
         Order o;
         o.id=next_id;
         o.side=buy?Side::Buy:Side::Sell;
         o.price=0;
         double life=0;
         if(market){
-            o.quantity=(int)llround(draw(p.aggressive_size));
+            const RateBucket *qb=lookup(p.aggressive_by_queue,opposite_queue(buy));
+            const Hist &size_hist=(qb!=nullptr and !qb->hist.value.empty())?qb->hist:p.aggressive_size;
+            o.quantity=(int)llround(draw(size_hist));
         }
         else{
-            long long d=llround(draw(p.placement));
+            const RateBucket *sb=spread_bucket();
+            const Hist &place_hist=(sb!=nullptr and !sb->hist.value.empty())?sb->hist:p.placement;
+            long long d=llround(draw(place_hist));
             long long bid=ob.best_bid();
             long long ask=ob.best_ask();
             long long ref=start_price;
@@ -222,7 +366,12 @@ int main(int argc,char**argv){
                 else if(ask!=OrderBook::none){
                     ref=ask-1;
                 }
-                o.price=ref-d;
+                o.price=max(1LL,min(max_ticks,ref-d));
+                if(ask!=OrderBook::none and o.price>=ask){
+                    o.price=ref;
+                    d=0;
+                    moved_to_best++;
+                }
             }
             else{
                 if(ask!=OrderBook::none){
@@ -231,11 +380,16 @@ int main(int argc,char**argv){
                 else if(bid!=OrderBook::none){
                     ref=bid+1;
                 }
-                o.price=ref+d;
+                o.price=max(1LL,min(max_ticks,ref+d));
+                if(bid!=OrderBook::none and o.price<=bid){
+                    o.price=ref;
+                    d=0;
+                    moved_to_best++;
+                }
             }
-            o.price=max(1LL,min(max_ticks,o.price));
+            limit_orders++;
             o.quantity=(int)llround(draw(p.new_size));
-            life=draw(p.cancel_life);
+            life=draw(life_hist(p,d));
         }
         next_id++;
         orders<<(buy?"BUY ":"SELL ")<<o.quantity<<' '<<(market?string("MKT"):formatPrice(o.price))<<'\n';
@@ -272,6 +426,7 @@ int main(int argc,char**argv){
                 cancels.push({t+life,o.id});
             }
         }
+        redraw(t);
     }
     orders.close();
     trades.close();
@@ -280,5 +435,6 @@ int main(int argc,char**argv){
         fail("error writing output files with prefix "+prefix);
     }
     cerr<<"sim: "<<next_id-1<<" orders, "<<cancel_commands<<" cancels, "<<ob.trades().size()<<" trades, "<<resting<<" resting at end, capacity "<<capacity<<" orders\n";
+    cerr<<"sim: "<<moved_to_best<<" of "<<limit_orders<<" limit orders would have crossed and were placed at their own best ("<<fixed<<setprecision(3)<<(limit_orders?100.0*moved_to_best/limit_orders:0.0)<<"%)\n";
     return 0;
 }
