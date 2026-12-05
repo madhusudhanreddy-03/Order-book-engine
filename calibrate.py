@@ -1,0 +1,460 @@
+#!/usr/bin/env python3
+import csv
+import json
+import re
+import statistics
+import sys
+from collections import Counter
+from pathlib import Path
+
+import convert_lobster
+
+ROOT = convert_lobster.ROOT
+LOBSTER = ROOT / "data" / "lobster"
+OUT_DIR = ROOT / "data" / "calib"
+NAME = re.compile(r"^([A-Za-z0-9.]+)_(\d{4}-\d{2}-\d{2})_(\d+)_(\d+)_message_50\.csv$")
+WARMUP = 60.0
+PLACE_MIN = -10
+PLACE_MAX = 50
+SIZE_BUCKETS = [(1, 9), (10, 49), (50, 99), (100, 199), (200, 499), (500, 999), (1000, 4999), (5000, None)]
+LIFE_EDGES = [0.0] + [10 ** (k / 2) for k in range(-10, 9)] + [None]
+
+
+class Book(convert_lobster.BookShape):
+    def __init__(self):
+        super().__init__()
+        self.qty = {1: Counter(), -1: Counter()}
+
+    def add(self, direction, ticks, size=0):
+        super().add(direction, ticks)
+        self.qty[direction][ticks] += size
+
+    def remove(self, direction, ticks, size=0):
+        super().remove(direction, ticks)
+        self.reduce(direction, ticks, size)
+
+    def reduce(self, direction, ticks, size):
+        q = self.qty[direction]
+        q[ticks] -= size
+        if ticks not in self.levels[direction]:
+            del q[ticks]
+
+    def state(self):
+        bid = self.best(1)
+        ask = self.best(-1)
+        nb = self.levels[1][bid] if bid is not None else 0
+        na = self.levels[-1][ask] if ask is not None else 0
+        qb = self.qty[1][bid] if bid is not None else 0
+        qa = self.qty[-1][ask] if ask is not None else 0
+        return bid, ask, nb, qb, na, qa
+
+
+def rank(values, p):
+    return values[min(len(values) - 1, int(p * len(values)))] if values else None
+
+
+def wrank(weights, p):
+    total = sum(weights.values())
+    if not total:
+        return None
+    acc = 0.0
+    for v in sorted(weights):
+        acc += weights[v]
+        if acc >= p * total:
+            return v
+    return max(weights)
+
+
+def share(n, d):
+    return round(n / d, 6) if d else None
+
+
+class Window:
+    def __init__(self, start, end):
+        self.start = start
+        self.end = end
+        self.spread = Counter()
+        self.depth = {k: Counter() for k in ("bid_orders", "bid_qty", "ask_orders", "ask_qty")}
+        self.place = Counter()
+        self.place_n = 0
+        self.place_cross = 0
+        self.place_no_best = 0
+        self.queue = []
+
+    def hold(self, t0, t1, st):
+        a = max(t0, self.start)
+        b = min(t1, self.end)
+        if b <= a:
+            return
+        d = b - a
+        bid, ask, nb, qb, na, qa = st
+        self.spread["one_side_empty" if bid is None or ask is None else ask - bid] += d
+        if bid is not None:
+            self.depth["bid_orders"][nb] += d
+            self.depth["bid_qty"][qb] += d
+        if ask is not None:
+            self.depth["ask_orders"][na] += d
+            self.depth["ask_qty"][qa] += d
+
+    def placement(self, t, direction, ticks, st):
+        if t < self.start:
+            return
+        bid, ask = st[0], st[1]
+        same, other = (bid, ask) if direction == 1 else (ask, bid)
+        self.place_n += 1
+        if other is not None and (ticks >= other if direction == 1 else ticks <= other):
+            self.place_cross += 1
+        if same is None:
+            self.place_no_best += 1
+            return
+        self.place[(same - ticks) if direction == 1 else (ticks - same)] += 1
+
+    def trade(self, t, queued):
+        if t >= self.start:
+            self.queue.append(queued)
+
+    def summary(self, mids, origin):
+        total = sum(self.spread.values())
+        two = sum(v for k, v in self.spread.items() if k != "one_side_empty")
+        spread = {
+            "share_1": share(self.spread[1], total),
+            "share_2": share(self.spread[2], total),
+            "share_3plus": share(sum(v for k, v in self.spread.items() if k != "one_side_empty" and k >= 3), total),
+            "share_locked_or_crossed": share(sum(v for k, v in self.spread.items() if k != "one_side_empty" and k <= 0), total),
+            "share_one_side_empty": share(self.spread["one_side_empty"], total),
+            "mean_ticks": round(sum(k * v for k, v in self.spread.items() if k != "one_side_empty") / two, 4) if two else None,
+            "time_weighted": {str(k): share(v, total) for k, v in sorted(self.spread.items(), key=lambda kv: (isinstance(kv[0], str), kv[0]))},
+        }
+        first = int(round(self.start - origin))
+        mid = {}
+        for lag in (1, 10):
+            diffs = [mids[k + lag] - mids[k] for k in range(max(first, 0), len(mids) - lag) if mids[k] is not None and mids[k + lag] is not None]
+            mid[f"{lag}s"] = {
+                "samples": len(diffs),
+                "std_ticks": round(statistics.pstdev(diffs), 4) if len(diffs) > 1 else None,
+                "share_unchanged": share(sum(1 for d in diffs if d == 0), len(diffs)),
+            }
+        depth = {k: {"median": wrank(v, 0.5), "p90": wrank(v, 0.9)} for k, v in self.depth.items()}
+        q = sorted(self.queue)
+        bins = [self.place[d] for d in range(PLACE_MIN, PLACE_MAX + 1)]
+        below = sum(v for k, v in self.place.items() if k < PLACE_MIN)
+        above = sum(v for k, v in self.place.items() if k > PLACE_MAX)
+        known = sum(self.place.values())
+        placement = {
+            "orders": self.place_n,
+            "no_same_side_best": self.place_no_best,
+            "share_improve": share(sum(v for k, v in self.place.items() if k < 0), known),
+            "share_join": share(self.place[0], known),
+            "share_behind": share(sum(v for k, v in self.place.items() if k > 0), known),
+            "share_cross_opposite": share(self.place_cross, self.place_n),
+            "histogram": {
+                "min": PLACE_MIN,
+                "max": PLACE_MAX,
+                "counts": bins,
+                "shares": [share(c, known) for c in bins],
+                "below_min": below,
+                "above_max": above,
+            },
+        }
+        return {
+            "placement": placement,
+            "spread": spread,
+            "mid_change": mid,
+            "best_depth": depth,
+            "queue_at_trade": {"executions": len(q), "median": rank(q, 0.5), "p90": rank(q, 0.9)},
+        }
+
+
+def size_hist(sizes):
+    c = Counter(sizes)
+    n = len(sizes)
+    exact = [v for v, k in c.most_common(10) if k / n >= 0.01] if n else []
+    rest = [s for s in sizes if s not in exact]
+    buckets = []
+    for lo, hi in SIZE_BUCKETS:
+        k = sum(1 for s in rest if s >= lo and (hi is None or s <= hi))
+        buckets.append({"lo": lo, "hi": hi, "count": k, "share": share(k, n)})
+    s = sorted(sizes)
+    return {
+        "count": n,
+        "mean": round(sum(s) / n, 2) if n else None,
+        "median": rank(s, 0.5),
+        "p90": rank(s, 0.9),
+        "exact": [{"size": v, "count": c[v], "share": share(c[v], n)} for v in exact],
+        "other_buckets": buckets,
+    }
+
+
+def life_hist(lives):
+    s = sorted(lives)
+    n = len(s)
+    buckets = []
+    for lo, hi in zip(LIFE_EDGES, LIFE_EDGES[1:]):
+        k = sum(1 for x in s if x >= lo and (hi is None or x < hi))
+        buckets.append({"lo_s": lo, "hi_s": hi, "count": k, "share": share(k, n)})
+    return {
+        "count": n,
+        "median_s": rank(s, 0.5),
+        "p90_s": rank(s, 0.9),
+        "histogram": buckets,
+    }
+
+
+def calibrate(path):
+    m = NAME.match(path.name)
+    ticker, date = m.group(1), m.group(2)
+    origin = int(m.group(3)) / 1000
+    end = int(m.group(4)) / 1000
+    windows = {"all": Window(origin, end), "after_warmup": Window(origin + WARMUP, end)}
+    book = Book()
+    orders = {}
+    types = Counter()
+    unknown = Counter()
+    unknown_after = Counter()
+    new_sizes = []
+    exec_sizes = []
+    aggressor = []
+    last_exec = None
+    lives = []
+    fate = Counter()
+    mids = []
+    st = book.state()
+    last_t = origin
+
+    with open(path, newline="") as f:
+        for row in csv.reader(f):
+            if not row:
+                continue
+            t = float(row[0])
+            etype, oid, size, raw, direction = (int(x) for x in row[1:6])
+            types[etype] += 1
+            while origin + len(mids) <= t:
+                mids.append(None if st[0] is None or st[1] is None else (st[0] + st[1]) / 2)
+            for w in windows.values():
+                w.hold(last_t, t, st)
+            last_t = t
+            if etype == 1:
+                new_sizes.append(size)
+            if etype == 4:
+                exec_sizes.append(size)
+                key = (row[0], direction)
+                if key == last_exec:
+                    aggressor[-1] += size
+                else:
+                    aggressor.append(size)
+                last_exec = key
+            else:
+                last_exec = None
+            if etype not in (1, 2, 3, 4):
+                continue
+            if etype != 1 and oid not in orders:
+                unknown[etype] += 1
+                if t >= origin + WARMUP:
+                    unknown_after[etype] += 1
+                continue
+            ticks = raw // 100
+            if etype == 1:
+                for w in windows.values():
+                    w.placement(t, direction, ticks, st)
+                orders[oid] = [size, ticks, direction, t, False]
+                book.add(direction, ticks, size)
+            else:
+                o = orders[oid]
+                if etype == 4:
+                    for w in windows.values():
+                        w.trade(t, book.levels[o[2]][o[1]])
+                cut = o[0] if etype == 3 else min(size, o[0])
+                o[0] -= cut
+                if o[0] <= 0:
+                    book.remove(o[2], o[1], cut)
+                    del orders[oid]
+                    if etype == 4:
+                        fate["executed"] += 1
+                    else:
+                        fate["cancelled_after_partial_fill" if o[4] else "cancelled"] += 1
+                        lives.append(t - o[3])
+                else:
+                    book.reduce(o[2], o[1], cut)
+                    if etype == 4:
+                        o[4] = True
+            st = book.state()
+
+    while origin + len(mids) <= end:
+        mids.append(None if st[0] is None or st[1] is None else (st[0] + st[1]) / 2)
+    for w in windows.values():
+        w.hold(last_t, end, st)
+
+    total = sum(types.values())
+    cancels = types[2] + types[3]
+    core = types[1] + cancels + types[4]
+    placed = types[1] - unknown[1]
+    cancelled = fate["cancelled"] + fate["cancelled_after_partial_fill"]
+    still = len(orders)
+    after = windows["after_warmup"].summary(mids, origin)
+    every = windows["all"].summary(mids, origin)
+    valid = [x for x in mids if x is not None]
+
+    def pick(s):
+        return {
+            "placement_share_join": s["placement"]["share_join"],
+            "placement_share_behind": s["placement"]["share_behind"],
+            "placement_share_improve": s["placement"]["share_improve"],
+            "placement_share_cross_opposite": s["placement"]["share_cross_opposite"],
+            "placement_no_same_side_best": s["placement"]["no_same_side_best"],
+            "spread_share_1": s["spread"]["share_1"],
+            "spread_share_2": s["spread"]["share_2"],
+            "spread_share_3plus": s["spread"]["share_3plus"],
+            "spread_mean_ticks": s["spread"]["mean_ticks"],
+            "mid_std_1s": s["mid_change"]["1s"]["std_ticks"],
+            "mid_std_10s": s["mid_change"]["10s"]["std_ticks"],
+            "bid_orders_median": s["best_depth"]["bid_orders"]["median"],
+            "ask_orders_median": s["best_depth"]["ask_orders"]["median"],
+            "bid_qty_median": s["best_depth"]["bid_qty"]["median"],
+            "ask_qty_median": s["best_depth"]["ask_qty"]["median"],
+            "queue_at_trade_median": s["queue_at_trade"]["median"],
+            "queue_at_trade_p90": s["queue_at_trade"]["p90"],
+        }
+
+    a, b = pick(every), pick(after)
+    return {
+        "ticker": ticker,
+        "date": date,
+        "source": path.name,
+        "window_seconds": end - origin,
+        "warmup_seconds": WARMUP,
+        "tick_dollars": 0.01,
+        "mean_mid_dollars": round(sum(valid) / len(valid) / 100, 4) if valid else None,
+        "events": {
+            "total": total,
+            "by_type": {str(k): types[k] for k in sorted(types)},
+            "per_second": round(total / (end - origin), 3),
+            "new_limit": {"count": types[1], "share": share(types[1], core)},
+            "cancel": {"count": cancels, "share": share(cancels, core), "partial": types[2], "full_delete": types[3]},
+            "visible_execution": {"count": types[4], "share": share(types[4], core)},
+            "hidden_execution": {"count": types[5]},
+            "share_base": "new_limit + cancel + visible_execution",
+            "unknown_order_events": {str(k): unknown[k] for k in sorted(unknown)},
+            "unknown_order_events_after_warmup": {str(k): unknown_after[k] for k in sorted(unknown_after)},
+        },
+        "placement": after["placement"],
+        "sizes": {
+            "new_limit": size_hist(new_sizes),
+            "visible_execution": size_hist(exec_sizes),
+            "aggressor_estimate": size_hist(aggressor),
+        },
+        "cancel_lifetime": life_hist(lives),
+        "fates": {
+            "placed": placed,
+            "cancelled": cancelled,
+            "cancelled_after_partial_fill": fate["cancelled_after_partial_fill"],
+            "executed": fate["executed"],
+            "resting_at_end": still,
+            "share_cancelled": share(cancelled, placed),
+            "share_executed": share(fate["executed"], placed),
+            "share_resting_at_end": share(still, placed),
+        },
+        "targets": {k: after[k] for k in ("spread", "mid_change", "best_depth", "queue_at_trade")},
+        "warmup_effect": {k: {"all_events": a[k], "after_warmup": b[k]} for k in a},
+    }
+
+
+def fmt_num(v, nd=2):
+    if v is None:
+        return "-"
+    if isinstance(v, float):
+        return f"{v:,.{nd}f}"
+    return f"{v:,}"
+
+
+def pc(v):
+    return "-" if v is None else f"{100 * v:.1f}%"
+
+
+def secs(v):
+    if v is None:
+        return "-"
+    return f"{v * 1000:.1f} ms" if v < 1 else f"{v:.1f} s"
+
+
+def top_exact(h):
+    return ", ".join(f"{e['size']} ({pc(e['share'])})" for e in h["exact"][:3]) or "-"
+
+
+def main():
+    files = sorted(p for p in LOBSTER.glob("*_message_50.csv") if NAME.match(p.name))
+    if not files:
+        print(f"No *_message_50.csv found in {LOBSTER}")
+        sys.exit(1)
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    res = []
+    for path in files:
+        print(f"{path.name} ...", flush=True)
+        r = calibrate(path)
+        out = OUT_DIR / f"{r['ticker']}.json"
+        out.write_text(json.dumps(r, indent=1))
+        print(f"  wrote {out.relative_to(ROOT)}")
+        res.append(r)
+    print()
+
+    rows = []
+
+    def add(label, f):
+        rows.append([label] + [f(r) for r in res])
+
+    add("Ticker", lambda r: r["ticker"])
+    add("Mean mid price ($)", lambda r: fmt_num(r["mean_mid_dollars"]))
+    add("Events", lambda r: fmt_num(r["events"]["total"]))
+    add("Events per second", lambda r: fmt_num(r["events"]["per_second"], 1))
+    add("New limit share", lambda r: pc(r["events"]["new_limit"]["share"]))
+    add("Cancel share (2+3)", lambda r: pc(r["events"]["cancel"]["share"]))
+    add("Visible execution share", lambda r: pc(r["events"]["visible_execution"]["share"]))
+    add("Hidden executions", lambda r: fmt_num(r["events"]["hidden_execution"]["count"]))
+    add("Placement: improve best", lambda r: pc(r["placement"]["share_improve"]))
+    add("Placement: join best (0)", lambda r: pc(r["placement"]["share_join"]))
+    add("Placement: behind best", lambda r: pc(r["placement"]["share_behind"]))
+    add("Placement: 1-5 ticks behind", lambda r: pc(sum(r["placement"]["histogram"]["shares"][-PLACE_MIN + 1:-PLACE_MIN + 6])))
+    add("Placement: >50 ticks behind", lambda r: pc(share(r["placement"]["histogram"]["above_max"], sum(r["placement"]["histogram"]["counts"]) + r["placement"]["histogram"]["above_max"] + r["placement"]["histogram"]["below_min"])))
+    add("Placement: crosses opposite", lambda r: pc(r["placement"]["share_cross_opposite"]))
+    add("New size median / p90", lambda r: f"{r['sizes']['new_limit']['median']} / {r['sizes']['new_limit']['p90']}")
+    add("New size top exact", lambda r: top_exact(r["sizes"]["new_limit"]))
+    add("Exec size median / p90", lambda r: f"{r['sizes']['visible_execution']['median']} / {r['sizes']['visible_execution']['p90']}")
+    add("Exec size top exact", lambda r: top_exact(r["sizes"]["visible_execution"]))
+    add("Aggressor size median / p90", lambda r: f"{r['sizes']['aggressor_estimate']['median']} / {r['sizes']['aggressor_estimate']['p90']}")
+    add("Cancel lifetime median", lambda r: secs(r["cancel_lifetime"]["median_s"]))
+    add("Cancel lifetime p90", lambda r: secs(r["cancel_lifetime"]["p90_s"]))
+    add("Cancelled under 100 ms", lambda r: pc(sum(b["share"] for b in r["cancel_lifetime"]["histogram"] if b["hi_s"] is not None and b["hi_s"] <= 0.1 + 1e-12)))
+    add("Fate: cancelled", lambda r: pc(r["fates"]["share_cancelled"]))
+    add("Fate: executed", lambda r: pc(r["fates"]["share_executed"]))
+    add("Fate: resting at end", lambda r: pc(r["fates"]["share_resting_at_end"]))
+    add("Spread 1 tick (time)", lambda r: pc(r["targets"]["spread"]["share_1"]))
+    add("Spread 2 ticks", lambda r: pc(r["targets"]["spread"]["share_2"]))
+    add("Spread 3+ ticks", lambda r: pc(r["targets"]["spread"]["share_3plus"]))
+    add("Spread mean (ticks)", lambda r: fmt_num(r["targets"]["spread"]["mean_ticks"]))
+    add("Mid change std 1 s (ticks)", lambda r: fmt_num(r["targets"]["mid_change"]["1s"]["std_ticks"]))
+    add("Mid change std 10 s (ticks)", lambda r: fmt_num(r["targets"]["mid_change"]["10s"]["std_ticks"]))
+    add("Mid unchanged over 1 s", lambda r: pc(r["targets"]["mid_change"]["1s"]["share_unchanged"]))
+    for side in ("bid", "ask"):
+        add(f"Best {side} orders median / p90", lambda r, s=side: f"{r['targets']['best_depth'][s + '_orders']['median']} / {r['targets']['best_depth'][s + '_orders']['p90']}")
+        add(f"Best {side} qty median / p90", lambda r, s=side: f"{fmt_num(r['targets']['best_depth'][s + '_qty']['median'])} / {fmt_num(r['targets']['best_depth'][s + '_qty']['p90'])}")
+    add("Queue at traded price med / p90", lambda r: f"{r['targets']['queue_at_trade']['median']} / {r['targets']['queue_at_trade']['p90']}")
+    add("Unknown-order events (all)", lambda r: fmt_num(sum(r["events"]["unknown_order_events"].values())))
+    add("  of which after 60 s", lambda r: fmt_num(sum(r["events"]["unknown_order_events_after_warmup"].values())))
+
+    widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
+    for i, row in enumerate(rows):
+        print("  ".join(c.ljust(widths[j]) if j == 0 else c.rjust(widths[j]) for j, c in enumerate(row)))
+        if i == 0:
+            print("  ".join("-" * w for w in widths))
+    print()
+    print("Effect of ignoring the first 60 s (all events -> after warm-up):")
+    for r in res:
+        changed = []
+        for k, v in r["warmup_effect"].items():
+            x, y = v["all_events"], v["after_warmup"]
+            if x != y:
+                changed.append(f"{k} {fmt_num(x, 4)} -> {fmt_num(y, 4)}")
+        print(f"  {r['ticker']}: " + ("; ".join(changed) if changed else "no change"))
+
+
+if __name__ == "__main__":
+    main()
