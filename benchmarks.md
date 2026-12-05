@@ -184,3 +184,58 @@
 - AAPL 0.0108 s and big.txt 0.1625 s here vs 0.0112 s and 0.165 s on Dec 3: drift between sessions.
 - An earlier run in the same day (matching only, 5 rounds) gave SPY 0.1401 s and big.txt 0.1527 s; the table above is from one session with latencies.
 - Max values not recorded (vary widely between runs).
+
+## Market simulator v1-v5 (Dec 5)
+- Simulator: sim.cpp, calibrated to MSFT 2012-06-21 9:30-10:30 by calibrate.py (data/calib/MSFT.params). Versions: v1 818fd04, v2 (committed together with v3 in 90bd51b, so not rebuildable on its own), v3 90bd51b, v4 d6021a7, v5 e6542db.
+- Validation: validate.py MSFT 20 <label>: seeds 1-20, 3,600 recorded seconds each after a 300 s warm-up, each simulated message file measured with calibrate.py's code; real values after calibrate.py's 60 s warm-up. Mean ± standard error across the 20 seeds. Tables in data/sim/validation_MSFT_v1..v5.txt.
+- The gap, ratio, reversal and after-a-move rows were added to validate.py in v4 and v5. For v1 and v3 they were measured afterwards by rebuilding sim.cpp from those commits (both reproduced every earlier value exactly); v2 has "-".
+- Acceptance rule (fixed before v3): spread at 1 tick at least 90% of the time and 10-second mid std within a factor of 2 of real (1.266). v1 no (std 12.9x too small), v2 no (spread 70.6%, std 3.5x too small), v3 no (2.2x), v4 no (2.8x), v5 yes (95.5%, 1.32x). v5 passes partly because two errors offset: about twice as many price moves as real (946-1,062 per hour in seeds 1-3 vs 472), with 77% reversals vs 46%.
+
+| Statistic | Real | v1 | v2 | v3 | v4 | v5 |
+|---|---|---|---|---|---|---|
+| Spread 1 tick (time share) | 98.02% | 98.04% ± 0.35% | 70.56% ± 1.54% | 94.59% ± 0.10% | 98.38% ± 0.07% | 95.48% ± 0.22% |
+| Spread 2 ticks | 1.98% | 1.04% ± 0.19% | 16.17% ± 0.57% | 5.41% ± 0.10% | 1.59% ± 0.07% | 3.84% ± 0.18% |
+| Spread 3+ ticks | 0.01% | 0.93% ± 0.28% | 13.28% ± 1.28% | 0.01% ± 0.00% | 0.03% ± 0.00% | 0.68% ± 0.04% |
+| Spread mean (ticks) | 1.020 | 1.042 ± 0.011 | 1.571 ± 0.050 | 1.054 ± 0.001 | 1.017 ± 0.001 | 1.053 ± 0.003 |
+| Mid change std 1 s (ticks) | 0.387 | 0.033 ± 0.005 | 0.131 ± 0.003 | 0.322 ± 0.003 | 0.205 ± 0.004 | 0.364 ± 0.010 |
+| Mid change std 10 s (ticks) | 1.266 | 0.098 ± 0.014 | 0.364 ± 0.009 | 0.570 ± 0.004 | 0.457 ± 0.009 | 0.961 ± 0.028 |
+| Mid unchanged over 1 s | 89.46% | 99.74% ± 0.05% | 94.92% ± 0.21% | 82.76% ± 0.29% | 93.93% ± 0.19% | 87.28% ± 0.59% |
+| Mid unchanged over 10 s | 49.11% | 98.49% ± 0.23% | 74.43% ± 0.84% | 60.72% ± 0.51% | 81.95% ± 0.48% | 67.64% ± 1.38% |
+| Best bid orders median | 17.000 | 55.650 ± 0.844 | 15.050 ± 0.153 | 22.400 ± 1.164 | 20.050 ± 0.294 | 11.400 ± 0.419 |
+| Best bid orders p90 | 28.000 | 74.850 ± 0.995 | 24.750 ± 0.331 | 77.350 ± 1.484 | 34.150 ± 0.504 | 27.350 ± 0.554 |
+| Best ask orders median | 15.000 | 55.300 ± 0.673 | 15.000 ± 0.229 | 19.250 ± 1.516 | 19.950 ± 0.500 | 11.650 ± 0.449 |
+| Best ask orders p90 | 28.000 | 74.000 ± 0.894 | 24.850 ± 0.310 | 77.200 ± 1.676 | 33.550 ± 0.540 | 27.250 ± 0.692 |
+| Best bid qty median | 7,300 | 27,143 ± 393 | 7,177 ± 79.335 | 11,100 ± 443 | 10,027 ± 157 | 5,812 ± 238 |
+| Best bid qty p90 | 16,166 | 39,316 ± 662 | 13,347 ± 195 | 39,948 ± 1,089 | 18,457 ± 331 | 14,319 ± 305 |
+| Best ask qty median | 6,683 | 27,201 ± 347 | 7,191 ± 117 | 10,332 ± 653 | 9,880 ± 248 | 5,880 ± 214 |
+| Best ask qty p90 | 13,618 | 38,808 ± 783 | 13,326 ± 235 | 38,988 ± 862 | 18,147 ± 320 | 14,526 ± 299 |
+| Queue at traded price median | 6.000 | 52.350 ± 0.504 | 13.000 ± 0.145 | 4.250 ± 0.099 | 9.250 ± 0.228 | 4.200 ± 0.092 |
+| Queue at traded price p90 | 17.000 | 72.300 ± 0.616 | 23.050 ± 0.223 | 69.950 ± 1.249 | 26.550 ± 0.336 | 15.750 ± 0.486 |
+| Gaps opened by execution: price keeps move | 78.81% | 60.71% ± 6.65% | - | 50.44% ± 0.41% | 77.14% ± 0.56% | 77.58% ± 0.39% |
+| Gaps opened by cancel: price keeps move | 62.34% | 57.63% ± 10.15% | - | 50.27% ± 0.42% | 77.24% ± 0.76% | 76.73% ± 0.38% |
+| Mid std ratio 10 s / 1 s | 3.270 | 2.991 ± 0.065 | - | 1.770 ± 0.010 | 2.234 ± 0.031 | 2.637 ± 0.023 |
+| Price moves that reverse the previous move | 46.28% | 68.85% ± 8.91% | - | 99.14% ± 0.09% | 91.54% ± 0.43% | 77.21% ± 0.27% |
+| After a move: qty at new best, advancing side | 700 | 498 ± 166 | - | 285 ± 8.192 | 272 ± 9.614 | 290 ± 6.882 |
+| After a move: qty at opposite best | 5,900 | 14,339 ± 1,830 | - | 34,389 ± 637 | 9,729 ± 215 | 2,090 ± 28.517 |
+| New limit orders per s | 19.429 | 19.261 ± 0.016 | 19.434 ± 0.016 | 30.253 ± 0.304 | 18.005 ± 0.210 | 27.315 ± 0.700 |
+| Cancels per s | 17.888 | 17.988 ± 0.018 | 18.310 ± 0.018 | 29.063 ± 0.297 | 16.996 ± 0.194 | 26.046 ± 0.673 |
+| Executions per s | 1.822 | 2.029 ± 0.009 | 1.682 ± 0.010 | 1.959 ± 0.021 | 1.418 ± 0.027 | 1.970 ± 0.050 |
+| Aggressor size median | 300 | 300 ± 0.000 | 300 ± 0.000 | 213 ± 3.168 | 292 ± 4.187 | 290 ± 2.977 |
+| Aggressor size mean | 912 | 804 ± 5.537 | 895 ± 7.343 | 644 ± 6.020 | 1,018 ± 10.258 | 759 ± 8.601 |
+| Placement: join best | 65.18% | 65.80% ± 0.04% | 65.85% ± 0.04% | 74.24% ± 0.16% | 63.55% ± 0.31% | 72.35% ± 0.47% |
+| Placement: improve best | 0.91% | 0.02% ± 0.00% | 0.27% ± 0.01% | 1.58% ± 0.01% | 0.80% ± 0.02% | 1.45% ± 0.03% |
+| Fate: executed | 7.42% | 6.49% ± 0.04% | 5.64% ± 0.05% | 3.81% ± 0.05% | 5.44% ± 0.06% | 4.63% ± 0.03% |
+| Cancel lifetime median (s) | 0.234 | 0.093 ± 0.001 | 0.090 ± 0.001 | 0.025 ± 0.001 | 0.295 ± 0.035 | 0.004 ± 0.002 |
+
+- Run time per simulated hour (3,600 recorded seconds plus the 300 s warm-up, wall time of sim.exe including writing its three output files). Each version rebuilt from its commit with g++ -std=c++17 -O2 -Wall and run with a parameter file restricted to the keys it reads (values identical to data/calib/MSFT.params); seeds 1-5, 3 rounds, all four versions interleaved in one session:
+
+| Version | Orders in the seed-1 run (incl. warm-up) | Mean of 15 runs | Median of 5 (seeds 1-5), range |
+|---|---|---|---|
+| v1 | 78,216 | 0.482 s | 0.505 s (0.497-0.520) |
+| v3 | 122,143 | 0.871 s | 0.904 s (0.827-0.930) |
+| v4 | 74,294 | 0.532 s | 0.569 s (0.537-0.586) |
+| v5 | 114,696 | 0.744 s | 0.797 s (0.650-0.850) |
+
+- Run time follows the number of orders: v3 and v5 send about 50% more orders than v1 and v4 (more time in a wide spread, where new orders arrive at 336 per second). v5 also examines every resting order at each mid-price move: 184 per move on average over seeds 1-5, about 200,000 per simulated hour. An earlier same-session comparison gave v4 0.513 s and v5 0.725 s (mean of 15).
+- Capacity: v5 runs needed 89,462-137,823 orders (seeds 1-20, incl. warm-up) against 78,135 expected from the real average rate; the safety factor is 2.5 (capacity 196,339). v4 needed 67,306-78,219.
+- Correctness: sim_check.py (seed 1, 600 s, tests/sim_MSFT.params): 34,982 commands, 1,351 trades identical in ob and brute.

@@ -22,7 +22,7 @@ On my machine, with synthetic data: **about 5.4 million orders/sec (about 6.6 mi
 
 Requires g++ with C++17, CMake 3.16 or newer, and Python 3 (standard library only). The same steps work on Windows and Linux.
 
-Build all four programs (`ob`, `brute`, `gen`, `gen_deep`) into `build\`. Every target compiles with `-std=c++17 -O2 -Wall` in every configuration (no `-O3`, no `NDEBUG`, so asserts stay on):
+Build all five programs (`ob`, `brute`, `gen`, `gen_deep`, `sim`) into `build\`. Every target compiles with `-std=c++17 -O2 -Wall` in every configuration (no `-O3`, no `NDEBUG`, so asserts stay on):
 
 ```powershell
 cmake -S . -B build -G "MinGW Makefiles"   # on Linux, leave out -G "MinGW Makefiles"
@@ -43,7 +43,7 @@ Both scripts exit with 0 if everything passes and 1 otherwise. On Windows, use `
 Without CMake, the engine builds with a single command:
 
 ```powershell
-g++ -std=c++17 -O2 -Wall main.cpp -o ob
+g++ -std=c++17 -O2 -Wall main.cpp orderbook.cpp -o ob
 Get-Content tests\orders.txt | .\ob.exe
 ```
 
@@ -185,7 +185,7 @@ python run_tests.py   # fixed tests
 python stress.py      # random stress test
 ```
 
-Both scripts also run automatically on every push: GitHub Actions builds the project on Linux and runs them (see `.github/workflows/ci.yml`). A second CI job builds with AddressSanitizer and UndefinedBehaviorSanitizer and runs the fixed tests and 200 stress-test seeds under them, so memory errors, leaks and undefined behaviour fail the build.
+Both scripts also run automatically on every push: GitHub Actions builds the project on Linux and runs them (see `.github/workflows/ci.yml`). A second CI job builds with AddressSanitizer and UndefinedBehaviorSanitizer and runs the fixed tests and 200 stress-test seeds under them, so memory errors, leaks and undefined behaviour fail the build. Both jobs then run `sim_check.py`, which checks that `ob` and `brute` reproduce the market simulator's trades exactly (see "Market simulator").
 
 On Windows, `run_tests.ps1` and `stress.ps1` are an alternative that compiles with g++ directly and runs the same tests.
 
@@ -309,6 +309,63 @@ python check_10level.py     # every *_message_50.csv: exact as given, cut to 10 
 ```
 
 `replay_all.py` writes its files to `data\`: `replay_<stock>_<date>_<levels>.txt` and `_expected.csv`, the corrected message file `corrected_<name>.csv` and its replay.
+
+## Market simulator
+
+`sim.cpp` is an agent-based market simulator that drives the `OrderBook` class with random order flow calibrated to one real hour: MSFT on 2012-06-21, 9:30-10:30 (the LOBSTER file from "Five stocks"). It answers two questions: how close a small model with measured parameters gets to the real book and price, and whether the engine's trades on a realistic workload can be checked exactly.
+
+**How it works.** Time is continuous, and orders arrive as Poisson event streams whose rates `calibrate.py` measures from the real hour:
+
+- New limit orders: the side, the distance from the best price on the order's own side, and the size are drawn from measured histograms. Each order also gets a lifetime, and its cancel is put in a priority queue; if the order has traded by then, the cancel simply fails. A new order never crosses the opposite best on arrival (the real data has none): if the drawn distance would cross, the order joins its own best instead.
+- Aggressive orders: market orders, with sizes drawn from real aggressive orders (executions grouped by timestamp and side).
+
+`calibrate.py` writes the parameters to `data\calib\<TICKER>.params`, a plain text file that the C++ code reads with `>>`: one `name value` per line, and histograms as `name count v1 w1 v2 w2 ...`. The simulation starts from an empty book, runs 300 simulated seconds of warm-up that are not recorded, then records the requested time. It writes three files: every command in the engine's input format (`_orders.txt`, from the first warm-up command, so the order ids match `ob`), the trades in the format `ob` prints (`_trades.txt`), and the recorded period as a LOBSTER message file (`_message.csv`), so the simulated hour is measured with exactly the same code as the real one. The random generator is `std::mt19937_64` and the same seed gives byte-identical files. The book is sized from the expected number of orders with a safety factor of 2.5; a run that would exceed it stops with a message instead of overrunning the book. A simulated hour plus the warm-up takes about 0.5-0.9 s (see `benchmarks.md`).
+
+**Correctness check.** `sim_check.py` runs the simulator (seed 1, 600 s, with the tracked parameter file `tests\sim_MSFT.params`, because `data\` is not in the repo), feeds its `_orders.txt` to `build\ob.exe` and `build\brute.exe`, and compares their TRADE lines, in order, with the trades the simulator received from the `OrderBook` class. Any difference, or a program that crashes or exits non-zero, fails the check. It runs in both CI jobs, including the one with AddressSanitizer and UndefinedBehaviorSanitizer. The latest run had 34,982 commands and 1,351 trades, identical in all three. So the simulator's trades are the engine's own trades, reproduced exactly by the independent brute-force engine; this checks one seeded run on every push, not every possible input.
+
+**Five versions.** Each version added one thing that the previous validation showed was missing, and every new parameter was measured from the real hour:
+
+1. **v1: constant rates.** Three streams at the hour's average rates (19.4 new orders and 0.61 aggressive orders per second), placement and sizes from histograms, and one lifetime histogram for all orders. About 55 orders queued at the best, against 15-17 in reality, and the mid price hardly moved (10-second std 0.098 ticks against 1.266). The cause: orders that join the best live much shorter lives than orders placed further back (median 0.8 ms against 6-8 s), and v1 gave every order the pooled lifetime.
+2. **v2: lifetimes by placement.** Each order's lifetime comes from the histogram of its placement (improves, joins, 1-2, 3-5, 6-20 or more than 20 ticks behind the best), and the no-crossing rule was added. Depth at the best now matched, but the spread was at 1 tick only 71% of the time (real 98%): when a level emptied, nothing refilled the gap quickly.
+3. **v3: rates that depend on the book (a queue-reactive model).** New orders arrive at 12.8 per second when the spread is 1 tick and at 336 per second when it is wider, each state with its own placement histogram. Excluding orders that share a timestamp with an execution changes the wide-spread rate only from 336 to 335 per second, so the refill is real and not an artifact of how trades are recorded. Aggressive orders arrive faster, and are smaller, when the queue they hit is short: 1.8 per second per side below 1,000 shares, 0.085 above 8,000, with mean sizes from 294 to 1,912 shares. After every event that changes the book, the waiting times of both streams are redrawn from the new rates, which is valid because exponential waiting times are memoryless; scheduled cancels keep their times. The spread went back to 95% at 1 tick, but gaps opened about three times too often and closed in a random direction.
+4. **v4: lifetimes by spread state, and the side that refills a gap.** Lifetimes come from a cell of placement and spread at arrival: an order that joins the best at a 1-tick spread lives a median 628 ms, during a wide spread 0.1 ms. During a wide spread, 91% of new orders come from the side opposite the level that just emptied, and 93% of those join their own best. The spread matched (98.4% at 1 tick) and gaps kept the move as often as in reality (77% against 79%), but the price bounced between two levels: 92% of moves reversed the previous one, against 46%.
+5. **v5: orders pulled after price moves.** After each mid-price move at a 1-tick spread, resting orders get extra cancels measured from the real hour: the cancel rate after a move minus the rate of comparable orders at moments with no move for 1 s, in windows of 0-10 ms, 10-100 ms and 100 ms-1 s, by side and distance from the new best. The effect is strong and fast: within a second, 37% of the orders at the best the price moved toward are pulled, and 25% of the old best queue, now 1-2 ticks behind, most of them within 10 ms. In the simulator, each resting order gets one draw per window at every move.
+
+**Acceptance rule.** The rule was fixed before the v3 run and not changed afterwards; v1 and v2 are scored against it in hindsight. The spread must be at 1 tick at least 90% of the time, and the 10-second mid-price std must be within a factor of 2 of the real value. No parameter was tuned to hit a target: everything a version added is a measured quantity, and bucket edges and time windows were chosen for sample size before the run that used them.
+
+**Validation.** `validate.py` runs 20 simulated hours (seeds 1-20, 3,600 s each after the warm-up), measures each one with `calibrate.py`'s code, and compares them with the real hour (after the 60 s that `calibrate.py` skips at the start). Mean ± standard error across the 20 seeds:
+
+| Statistic | Real | v1 | v2 | v3 | v4 | v5 |
+|---|---|---|---|---|---|---|
+| Spread at 1 tick (share of time) | 98.02% | 98.04% ± 0.35% | 70.56% ± 1.54% | 94.59% ± 0.10% | 98.38% ± 0.07% | 95.48% ± 0.22% |
+| Spread mean (ticks) | 1.020 | 1.042 ± 0.011 | 1.571 ± 0.050 | 1.054 ± 0.001 | 1.017 ± 0.001 | 1.053 ± 0.003 |
+| Mid-price std over 1 s (ticks) | 0.387 | 0.033 ± 0.005 | 0.131 ± 0.003 | 0.322 ± 0.003 | 0.205 ± 0.004 | 0.364 ± 0.010 |
+| Mid-price std over 10 s (ticks) | 1.266 | 0.098 ± 0.014 | 0.364 ± 0.009 | 0.570 ± 0.004 | 0.457 ± 0.009 | 0.961 ± 0.028 |
+| Ratio of 10 s to 1 s std | 3.270 | 2.991 ± 0.065 | - | 1.770 ± 0.010 | 2.234 ± 0.031 | 2.637 ± 0.023 |
+| Orders at the best bid, median | 17 | 55.65 ± 0.84 | 15.05 ± 0.15 | 22.40 ± 1.16 | 20.05 ± 0.29 | 11.40 ± 0.42 |
+| Quantity at the best bid, median | 7,300 | 27,143 ± 393 | 7,177 ± 79 | 11,100 ± 443 | 10,027 ± 157 | 5,812 ± 238 |
+| Orders queued at the traded price, median | 6 | 52.35 ± 0.50 | 13.00 ± 0.15 | 4.25 ± 0.10 | 9.25 ± 0.23 | 4.20 ± 0.09 |
+| Gaps opened by an execution where the price keeps the move | 78.81% | 60.71% ± 6.65% | - | 50.44% ± 0.41% | 77.14% ± 0.56% | 77.58% ± 0.39% |
+| Price moves that reverse the previous move | 46.28% | 68.85% ± 8.91% | - | 99.14% ± 0.09% | 91.54% ± 0.43% | 77.21% ± 0.27% |
+| Quantity at the opposite best right after a move, median | 5,900 | 14,339 ± 1,830 | - | 34,389 ± 637 | 9,729 ± 215 | 2,090 ± 29 |
+| New limit orders per second | 19.43 | 19.26 ± 0.02 | 19.43 ± 0.02 | 30.25 ± 0.30 | 18.01 ± 0.21 | 27.32 ± 0.70 |
+| Executions per second | 1.822 | 2.029 ± 0.009 | 1.682 ± 0.010 | 1.959 ± 0.021 | 1.418 ± 0.027 | 1.970 ± 0.050 |
+| **Passes the acceptance rule** | | no: 10 s std 12.9x too small | no: spread 71%, 10 s std 3.5x too small | no: 10 s std 2.2x too small | no: 10 s std 2.8x too small | **yes**: 95.5%, 10 s std within 1.32x |
+
+The rows with "-" were added to `validate.py` after v2. v2 is not in the git history on its own (it was committed together with v3), so they could not be measured for it; v1 and v3 were rebuilt from their commits, reproduced all their earlier numbers exactly, and were measured then. v1's values in those rows have large errors because its price rarely moves. The full tables, with every statistic, are in `benchmarks.md`.
+
+**What v5 does not show.** v5 passes the rule, but partly because two errors offset each other. Its price moves about twice as often as the real one (946-1,062 moves per hour in seeds 1-3, against 472) and reverses the previous move 77% of the time, against 46%: a price that moves too often but keeps undoing its moves happens to end up with roughly the right 10-second std. The likely missing mechanism is re-placement. A real trader who pulls an order after a move usually puts it back at the new price, so liquidity follows the price; in the simulator, a pulled order is simply gone. That thins the levels next to the best (the opposite best right after a move holds 2,090 shares against 5,900), cancels empty the best level far more often than in reality (876 times in seed 1's hour, against 79), and each extra gap brings a burst of refill orders (27 new orders per second against 19.4). Re-placement has not been measured yet. The model is also calibrated and validated on one stock and one hour of 2012 (MSFT); `calibrate.py` writes parameter files for AAPL and SPY too, but they have not been validated.
+
+Run it:
+
+```powershell
+cmake --build build
+python calibrate.py              # reads data\lobster\*_message_50.csv; writes data\calib\<TICKER>.json (statistics) and <TICKER>.params (simulator input)
+mkdir data\sim                   # once; the simulator does not create folders
+.\build\sim.exe data\calib\MSFT.params 1 3600 data\sim\run   # <params file> <seed> <seconds> <out prefix>: writes run_orders.txt, run_trades.txt, run_message.csv
+python validate.py MSFT 20 v5    # 20 seeds against the real hour; with a label, also writes data\sim\validation_MSFT_v5.txt
+python sim_check.py              # ob and brute must reproduce the simulator's trades exactly; exits with 1 otherwise
+```
 
 ## Performance
 
@@ -495,4 +552,4 @@ The same caution as in Finding 9 applies. The books are small: SPY has at most 7
 - Few generated MODIFYs hit a resting order: in one sample, only about 21% of valid MODIFY lines targeted an order still in the book, and the rest took the "Modify failed" path. The stress test therefore exercises the keep-place and re-entry paths less than the line mix suggests; the fixed tests cover each of them directly.
 - The synthetic benchmark inputs contain no IOC, FOK or MODIFY lines. The real-data replay in Finding 9 measures MODIFY latency (469 modifies, all lowering the quantity at the same price, so all on the keep-place path) and includes its 4,055 IOC lines in the order latencies. IOC latency on its own, FOK, and modifies that re-enter the book have not been measured.
 - Known quirk: the engine is now the `OrderBook` class, but `main.cpp` still keeps its parsed commands and output messages in global vectors (`commands`, `msgs`), and `brute.cpp` keeps its whole book in globals.
-- Next: a bitmap to skip empty price levels quickly (it would also speed up the FOK count); a cycle-counter timer for sub-100 ns resolution; a benchmark workload with IOC, FOK and MODIFY lines.
+- Next: a bitmap to skip empty price levels quickly (it would also speed up the FOK count); a cycle-counter timer for sub-100 ns resolution; a benchmark workload with IOC, FOK and MODIFY lines; re-placement of pulled orders in the market simulator (an order pulled after a price move put back at the new price), the mechanism v5 is missing (see "Market simulator").
