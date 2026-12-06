@@ -54,13 +54,132 @@ struct Params{
     Hist placement_wide_other;
     vector<MoveCancel>move_cancel;
 };
-mt19937_64 rng;
+struct MMConfig{
+    bool on=false;
+    long long offset=0;
+    long long size=100;
+    double skew=0;
+    long long limit=1000;
+    bool patient=false;
+    long long tol=0;
+    double latency=0;
+};
+struct MMQuote{
+    int id=0;
+    long long price=0;
+    int remaining=0;
+};
+struct MMFill{
+    double t;
+    int id;
+    bool buy;
+    long long price;
+    int qty;
+    long long mid2;
+    int ahead;
+    bool taker;
+    long long later[3];
+};
+struct MMTrigger{
+    double at;
+    long long bid;
+    long long ask;
+};
+mt19937_64 background_rng;
 [[noreturn]] void fail(const string &msg){
     cerr<<"sim: "<<msg<<'\n';
     exit(1);
 }
+string fmt_half(long long h){
+    long long m=h*5;
+    string sign=m<0?"-":"";
+    m=llabs(m);
+    string frac=to_string(m%1000);
+    while(frac.size()<3){
+        frac='0'+frac;
+    }
+    return sign+to_string(m/1000)+'.'+frac;
+}
+bool parse_ll(const string &s,long long &v){
+    size_t used=0;
+    try{
+        v=stoll(s,&used);
+    }
+    catch(...){
+        return false;
+    }
+    return !s.empty() and used==s.size();
+}
+bool parse_double(const string &s,double &v){
+    size_t used=0;
+    try{
+        v=stod(s,&used);
+    }
+    catch(...){
+        return false;
+    }
+    return !s.empty() and used==s.size() and isfinite(v);
+}
+MMConfig read_mm(int argc,char**argv){
+    MMConfig c;
+    set<string>seen;
+    for(int i=5;i<argc;i++){
+        string arg=argv[i];
+        size_t eq=arg.find('=');
+        if(eq==string::npos){
+            fail("market maker arguments are key=value, got '"+arg+"'");
+        }
+        string key=arg.substr(0,eq);
+        string value=arg.substr(eq+1);
+        if(!seen.insert(key).second){
+            fail("market maker argument '"+key+"' given twice");
+        }
+        long long n=0;
+        double x=0;
+        bool ok=false;
+        if(key=="mm"){
+            ok=parse_ll(value,n) and (n==0 or n==1);
+            c.on=n==1;
+        }
+        else if(key=="offset"){
+            ok=parse_ll(value,n) and n>=0 and n<=max_ticks;
+            c.offset=n;
+        }
+        else if(key=="size"){
+            ok=parse_ll(value,n) and n>=1 and n<=1000000000;
+            c.size=n;
+        }
+        else if(key=="skew"){
+            ok=parse_double(value,x) and x>=0 and x<=1000000;
+            c.skew=x;
+        }
+        else if(key=="limit"){
+            ok=parse_ll(value,n) and n>=0 and n<=1000000000;
+            c.limit=n;
+        }
+        else if(key=="policy"){
+            ok=value=="eager" or value=="patient";
+            c.patient=value=="patient";
+        }
+        else if(key=="tol"){
+            ok=parse_ll(value,n) and n>=0 and n<=max_ticks;
+            c.tol=n;
+        }
+        else if(key=="latency"){
+            ok=parse_double(value,x) and x>=0 and x<=1e9;
+            c.latency=x;
+        }
+        else{
+            fail("unknown market maker argument '"+key+"' (known: mm offset size skew limit policy tol latency)");
+        }
+        if(!ok){
+            fail("bad value '"+value+"' for market maker argument '"+key+"'");
+        }
+    }
+    return c;
+}
 double uniform01(){
-    return (rng()>>11)*(1.0/9007199254740992.0);
+    return (background_rng()>>11)*(1.0/9007199254740992.0);
 }
 double exponential(double rate){
     if(rate<=0){
@@ -289,8 +408,8 @@ Params read_params(const string &path){
     return p;
 }
 int main(int argc,char**argv){
-    if(argc!=5){
-        cerr<<"usage: sim <params file> <seed> <seconds> <out prefix>\n";
+    if(argc<5){
+        cerr<<"usage: sim <params file> <seed> <seconds> <out prefix> [mm=1 offset=0 size=100 skew=0 limit=1000 policy=eager|patient tol=0 latency=0]\n";
         return 1;
     }
     Params p=read_params(argv[1]);
@@ -318,13 +437,15 @@ int main(int argc,char**argv){
     if(used!=seconds_str.size() or !(seconds>0) or !isfinite(seconds)){
         fail("seconds must be a positive number, got '"+seconds_str+"'");
     }
-    rng.seed(seed);
+    MMConfig mm=read_mm(argc,argv);
+    background_rng.seed(seed);
     double end_time=warmup+seconds;
     double expected=(p.new_rate+p.aggressive_rate)*end_time;
-    if(expected*safety+capacity_margin>INT_MAX/4){
+    double factor=mm.on?2*safety:safety;
+    if(expected*factor+capacity_margin>INT_MAX/4){
         fail("expected number of orders is too large for the order book");
     }
-    int capacity=(int)ceil(expected*safety)+capacity_margin;
+    int capacity=(int)ceil(expected*factor)+capacity_margin;
     size_t max_trades=2*(size_t)capacity;
     OrderBook ob(capacity,capacity,max_trades);
     vector<int>remaining(capacity+1,0);
@@ -455,6 +576,287 @@ int main(int argc,char**argv){
     long long cancel_commands=0;
     long long limit_orders=0;
     long long moved_to_best=0;
+    const double horizon[3]={1,10,60};
+    double latency=mm.latency/1000;
+    vector<char>is_mm(mm.on?capacity+1:0,0);
+    vector<int>mm_ahead(mm.on?capacity+1:0,0);
+    MMQuote mm_bid;
+    MMQuote mm_ask;
+    long long inv=0;
+    long long cash=0;
+    long long last_mid2=-1;
+    long long spread2=0;
+    long long bought=0;
+    long long sold=0;
+    long long max_inv=0;
+    long long mm_placed=0;
+    long long mm_cancels=0;
+    long long mm_modifies=0;
+    long long taker_fills=0;
+    long long peak2=0;
+    long long drawdown2=0;
+    long long profit2=0;
+    long long next_second=1;
+    long long whole_seconds=(long long)floor(seconds);
+    size_t marked[3]={0,0,0};
+    vector<MMFill>fills;
+    deque<MMTrigger>pending;
+    ofstream mm_orders;
+    ofstream mm_pnl;
+    if(mm.on){
+        mm_orders.open(prefix+"_mm_orders.csv",ios::binary);
+        mm_pnl.open(prefix+"_mm_pnl.csv",ios::binary);
+        if(!mm_orders or !mm_pnl){
+            fail("cannot create market maker output files with prefix "+prefix);
+        }
+        mm_orders<<fixed<<setprecision(9)<<"time,order_id,side,price,qty,ahead\n";
+        mm_pnl<<fixed<<setprecision(9)<<"time,cash,inventory,mid,profit\n";
+    }
+    auto stamp_of=[&](double t){
+        return open_time+(t-warmup);
+    };
+    auto mm_resting=[&](){
+        return (mm_bid.id!=0)+(mm_ask.id!=0);
+    };
+    auto ex_bid=[&](){
+        long long b=ob.best_bid();
+        if(b==OrderBook::none or mm_bid.id==0 or mm_bid.price!=b or ob.orders_at(Side::Buy,b)>1){
+            return b;
+        }
+        return ob.best_bid_below(b);
+    };
+    auto ex_ask=[&](){
+        long long a=ob.best_ask();
+        if(a==OrderBook::none or mm_ask.id==0 or mm_ask.price!=a or ob.orders_at(Side::Sell,a)>1){
+            return a;
+        }
+        return ob.best_ask_above(a);
+    };
+    auto ref_mid2=[&](){
+        long long b=ex_bid();
+        long long a=ex_ask();
+        if(b!=OrderBook::none and a!=OrderBook::none){
+            last_mid2=b+a;
+        }
+        return last_mid2;
+    };
+    auto pnl_row=[&](double t){
+        long long m=max(0LL,ref_mid2());
+        profit2=2*cash+inv*m;
+        peak2=max(peak2,profit2);
+        drawdown2=max(drawdown2,peak2-profit2);
+        mm_pnl<<stamp_of(t)<<','<<fmt_half(2*cash)<<','<<inv<<','<<fmt_half(m)<<','<<fmt_half(profit2)<<'\n';
+    };
+    auto advance=[&](double now,bool inclusive){
+        for(int h=0;h<3;h++){
+            while(marked[h]<fills.size()){
+                double due=fills[marked[h]].t+horizon[h];
+                if(due>now or (due==now and !inclusive)){
+                    break;
+                }
+                fills[marked[h]].later[h]=ref_mid2();
+                marked[h]++;
+            }
+        }
+        while(next_second<=whole_seconds){
+            double due=warmup+next_second;
+            if(due>now or (due==now and !inclusive)){
+                break;
+            }
+            pnl_row(due);
+            next_second++;
+        }
+    };
+    auto mm_fill=[&](double t,int id,bool buy,long long price,int qty,long long mid2,bool taker){
+        if(buy){
+            inv+=qty;
+            cash-=price*qty;
+            bought+=qty;
+            spread2+=(mid2-2*price)*qty;
+        }
+        else{
+            inv-=qty;
+            cash+=price*qty;
+            sold+=qty;
+            spread2+=(2*price-mid2)*qty;
+        }
+        max_inv=max(max_inv,llabs(inv));
+        if(taker){
+            taker_fills++;
+        }
+        MMFill f;
+        f.t=t;
+        f.id=id;
+        f.buy=buy;
+        f.price=price;
+        f.qty=qty;
+        f.mid2=mid2;
+        f.ahead=mm_ahead[id];
+        f.taker=taker;
+        for(int h=0;h<3;h++){
+            f.later[h]=-1;
+        }
+        fills.push_back(f);
+    };
+    auto mm_maker_fill=[&](double t,int rid,long long price,int qty,long long mid2){
+        bool buy=rid==mm_bid.id;
+        MMQuote &q=buy?mm_bid:mm_ask;
+        if(q.id!=rid){
+            fail("trade against unknown market maker order #"+to_string(rid));
+        }
+        q.remaining-=qty;
+        if(q.remaining==0){
+            q=MMQuote{};
+        }
+        mm_fill(t,rid,buy,price,qty,mid2,false);
+    };
+    auto mm_cancel=[&](double t,MMQuote &q,bool buy){
+        orders<<"CANCEL "<<q.id<<'\n';
+        if(!ob.cancel(q.id)){
+            fail("market maker cancel of order #"+to_string(q.id)+" failed");
+        }
+        message(stamp_of(t),3,q.id,q.remaining,q.price,buy);
+        mm_cancels++;
+        q=MMQuote{};
+    };
+    auto mm_reduce=[&](double t,MMQuote &q,bool buy,int qty){
+        orders<<"MODIFY "<<q.id<<' '<<qty<<' '<<formatPrice(q.price)<<'\n';
+        if(ob.modify(q.id,qty,q.price)!=ModifyResult::ok){
+            fail("market maker modify of order #"+to_string(q.id)+" failed");
+        }
+        message(stamp_of(t),2,q.id,q.remaining-qty,q.price,buy);
+        q.remaining=qty;
+        mm_modifies++;
+    };
+    auto mm_place=[&](double t,MMQuote &q,bool buy,long long price,int qty,long long mid2){
+        if(next_id>capacity){
+            fail("market maker order #"+to_string(next_id)+" would exceed the order book capacity of "+to_string(capacity)+" orders");
+        }
+        if(ob.trades().size()+resting+1>max_trades){
+            fail("the next market maker order could exceed the trade capacity of "+to_string(max_trades)+" trades");
+        }
+        Order o;
+        o.id=next_id;
+        o.side=buy?Side::Buy:Side::Sell;
+        o.price=price;
+        o.quantity=qty;
+        next_id++;
+        is_mm[o.id]=1;
+        mm_ahead[o.id]=ob.orders_at(o.side,price);
+        double stamp=stamp_of(t);
+        orders<<(buy?"BUY ":"SELL ")<<qty<<' '<<formatPrice(price)<<'\n';
+        mm_orders<<stamp<<','<<o.id<<','<<(buy?"BUY":"SELL")<<','<<formatPrice(price)<<','<<qty<<','<<mm_ahead[o.id]<<'\n';
+        mm_placed++;
+        size_t before=ob.trades().size();
+        if(ob.add(o,false,0)!=AddResult::ok){
+            fail("the engine rejected market maker order #"+to_string(o.id));
+        }
+        const vector<Trade>&tr=ob.trades();
+        int filled=0;
+        for(size_t i=before;i<tr.size();i++){
+            const Trade &x=tr[i];
+            int rid=buy?x.sellOrderId:x.buyOrderId;
+            if(is_mm[rid]){
+                fail("market maker order #"+to_string(o.id)+" traded with its own order #"+to_string(rid));
+            }
+            filled+=x.quantity;
+            remaining[rid]-=x.quantity;
+            if(remaining[rid]==0){
+                resting--;
+                live_remove(rid);
+            }
+            trades<<"TRADE buy #"<<x.buyOrderId<<" sell #"<<x.sellOrderId<<" "<<x.quantity<<" @ "<<formatPrice(x.price)<<'\n';
+            message(stamp,4,rid,x.quantity,x.price,!buy);
+            mm_fill(t,o.id,buy,x.price,x.quantity,mid2,true);
+        }
+        if(qty>filled){
+            q.id=o.id;
+            q.price=price;
+            q.remaining=qty-filled;
+            message(stamp,1,o.id,q.remaining,price,buy);
+        }
+        return filled>0;
+    };
+    auto keep_quote=[&](const MMQuote &q,long long target,bool buy){
+        if(q.id==0 or target==OrderBook::none){
+            return false;
+        }
+        if(!mm.patient){
+            return q.price==target;
+        }
+        long long worse=buy?target-q.price:q.price-target;
+        return worse>=0 and worse<=mm.tol;
+    };
+    function<void(double)>mm_trigger;
+    auto mm_requote=[&](double t,long long b,long long a){
+        long long tb=OrderBook::none;
+        long long ta=OrderBook::none;
+        int qb=0;
+        int qa=0;
+        if(b!=OrderBook::none and a!=OrderBook::none){
+            long long shift=llround(mm.skew*(double)inv/(double)mm.size);
+            tb=min(b-mm.offset-shift,a-1);
+            ta=max(a+mm.offset-shift,b+1);
+            qb=(int)min(mm.size,mm.limit-inv);
+            qa=(int)min(mm.size,mm.limit+inv);
+            if(tb<1 or qb<=0){
+                tb=OrderBook::none;
+            }
+            if(ta>max_ticks or qa<=0){
+                ta=OrderBook::none;
+            }
+        }
+        bool keep_bid=keep_quote(mm_bid,tb,true);
+        bool keep_ask=keep_quote(mm_ask,ta,false);
+        long long b0=ob.best_bid();
+        long long a0=ob.best_ask();
+        long long mid2=ref_mid2();
+        bool changed=false;
+        bool traded=false;
+        if(mm_bid.id!=0 and !keep_bid){
+            mm_cancel(t,mm_bid,true);
+            changed=true;
+        }
+        if(mm_ask.id!=0 and !keep_ask){
+            mm_cancel(t,mm_ask,false);
+            changed=true;
+        }
+        if(keep_bid and mm_bid.remaining>qb){
+            mm_reduce(t,mm_bid,true,qb);
+            changed=true;
+        }
+        if(keep_ask and mm_ask.remaining>qa){
+            mm_reduce(t,mm_ask,false,qa);
+            changed=true;
+        }
+        if(tb!=OrderBook::none and mm_bid.id==0){
+            traded=mm_place(t,mm_bid,true,tb,qb,mid2) or traded;
+            changed=true;
+        }
+        if(ta!=OrderBook::none and mm_ask.id==0){
+            traded=mm_place(t,mm_ask,false,ta,qa,mid2) or traded;
+            changed=true;
+        }
+        if(changed){
+            track(b0,a0);
+        }
+        if(traded){
+            mm_trigger(t);
+        }
+    };
+    mm_trigger=[&](double t){
+        if(!mm.on or t<warmup){
+            return;
+        }
+        long long b=ex_bid();
+        long long a=ex_ask();
+        if(latency==0){
+            mm_requote(t,b,a);
+        }
+        else{
+            pending.push_back(MMTrigger{t+latency,b,a});
+        }
+    };
     while(true){
         double next_cancel=INFINITY;
         if(!cancels.empty()){
@@ -468,8 +870,18 @@ int main(int argc,char**argv){
             next_extra=get<0>(extra.top());
         }
         double t=min(min(next_new,next_aggressive),min(next_cancel,next_extra));
+        if(!pending.empty() and pending.front().at<=t and pending.front().at<end_time){
+            MMTrigger e=pending.front();
+            pending.pop_front();
+            advance(e.at,false);
+            mm_requote(e.at,e.bid,e.ask);
+            continue;
+        }
         if(t>=end_time){
             break;
+        }
+        if(mm.on){
+            advance(t,false);
         }
         bool record=t>=warmup;
         double stamp=open_time+(t-warmup);
@@ -498,6 +910,7 @@ int main(int argc,char**argv){
                 remaining[id]=0;
                 resting--;
                 live_remove(id);
+                mm_trigger(t);
                 track(b0,a0);
                 check_move(t);
                 redraw(t);
@@ -508,7 +921,7 @@ int main(int argc,char**argv){
         if(next_id>capacity){
             fail("order #"+to_string(next_id)+" would exceed the order book capacity of "+to_string(capacity)+" orders (expected "+to_string((long long)expected)+"); raise the safety factor");
         }
-        if(ob.trades().size()+resting+1>max_trades){
+        if(ob.trades().size()+resting+mm_resting()+1>max_trades){
             fail("the next order could exceed the trade capacity of "+to_string(max_trades)+" trades");
         }
         long long bid=ob.best_bid();
@@ -578,6 +991,7 @@ int main(int argc,char**argv){
         }
         next_id++;
         orders<<(buy?"BUY ":"SELL ")<<o.quantity<<' '<<(market?string("MKT"):formatPrice(o.price))<<'\n';
+        long long event_mid2=mm_resting()>0?ref_mid2():0;
         size_t before=ob.trades().size();
         if(ob.add(o,market,0)!=AddResult::ok){
             fail("the engine rejected order #"+to_string(o.id));
@@ -588,10 +1002,15 @@ int main(int argc,char**argv){
             const Trade &x=tr[i];
             int rid=buy?x.sellOrderId:x.buyOrderId;
             filled+=x.quantity;
-            remaining[rid]-=x.quantity;
-            if(remaining[rid]==0){
-                resting--;
-                live_remove(rid);
+            if(mm.on and is_mm[rid]){
+                mm_maker_fill(t,rid,x.price,x.quantity,event_mid2);
+            }
+            else{
+                remaining[rid]-=x.quantity;
+                if(remaining[rid]==0){
+                    resting--;
+                    live_remove(rid);
+                }
             }
             trades<<"TRADE buy #"<<x.buyOrderId<<" sell #"<<x.sellOrderId<<" "<<x.quantity<<" @ "<<formatPrice(x.price)<<'\n';
             if(record){
@@ -613,6 +1032,7 @@ int main(int argc,char**argv){
                 cancels.push({t+life,o.id});
             }
         }
+        mm_trigger(t);
         track(bid,ask);
         check_move(t);
         redraw(t);
@@ -626,5 +1046,58 @@ int main(int argc,char**argv){
     cerr<<"sim: "<<next_id-1<<" orders, "<<cancel_commands<<" cancels, "<<ob.trades().size()<<" trades, "<<resting<<" resting at end, capacity "<<capacity<<" orders\n";
     cerr<<"sim: "<<moved_to_best<<" of "<<limit_orders<<" limit orders would have crossed and were placed at their own best ("<<fixed<<setprecision(3)<<(limit_orders?100.0*moved_to_best/limit_orders:0.0)<<"%)\n";
     cerr<<"sim: "<<moves<<" mid-price moves, "<<examined<<" resting orders examined ("<<setprecision(1)<<(moves?(double)examined/moves:0.0)<<" per move), "<<extra_scheduled<<" extra cancels scheduled, "<<extra_cancels<<" carried out\n";
+    if(!mm.on){
+        return 0;
+    }
+    advance(end_time,true);
+    if((double)whole_seconds<seconds){
+        pnl_row(end_time);
+    }
+    ofstream mm_fills(prefix+"_mm_fills.csv",ios::binary);
+    mm_fills<<fixed<<setprecision(9)<<"time,order_id,side,price,qty,mid,ahead,mid_1s,mid_10s,mid_60s,taker\n";
+    long long adverse2[3]={0,0,0};
+    long long known_qty[3]={0,0,0};
+    long long known_fills[3]={0,0,0};
+    for(auto &f:fills){
+        mm_fills<<stamp_of(f.t)<<','<<f.id<<','<<(f.buy?"BUY":"SELL")<<','<<formatPrice(f.price)<<','<<f.qty<<','<<fmt_half(f.mid2)<<','<<f.ahead;
+        for(int h=0;h<3;h++){
+            mm_fills<<',';
+            if(f.later[h]>=0){
+                mm_fills<<fmt_half(f.later[h]);
+                adverse2[h]+=(f.buy?f.mid2-f.later[h]:f.later[h]-f.mid2)*f.qty;
+                known_qty[h]+=f.qty;
+                known_fills[h]++;
+            }
+        }
+        mm_fills<<','<<(f.taker?1:0)<<'\n';
+    }
+    mm_orders.close();
+    mm_pnl.close();
+    mm_fills.close();
+    if(!mm_orders or !mm_pnl or !mm_fills){
+        fail("error writing market maker output files with prefix "+prefix);
+    }
+    long long final_mid2=max(0LL,ref_mid2());
+    long long total2=2*cash+inv*final_mid2;
+    cerr<<"mm: policy "<<(mm.patient?"patient":"eager")<<", offset "<<mm.offset<<", size "<<mm.size<<", skew "<<defaultfloat<<setprecision(10)<<mm.skew<<", limit "<<mm.limit<<", tol "<<mm.tol<<", latency "<<mm.latency<<" ms\n";
+    cerr<<"mm: "<<mm_placed<<" orders placed, "<<mm_cancels<<" cancels, "<<mm_modifies<<" quantity reductions, "<<mm_resting()<<" resting at end\n";
+    cerr<<"mm: "<<fills.size()<<" fills ("<<fixed<<setprecision(1)<<fills.size()*3600.0/seconds<<" per hour, "<<taker_fills<<" as taker), buy volume "<<bought<<", sell volume "<<sold<<"\n";
+    cerr<<"mm: final inventory "<<inv<<", max absolute inventory "<<max_inv<<"\n";
+    cerr<<"mm: cash "<<fmt_half(2*cash)<<", final mid "<<fmt_half(final_mid2)<<"\n";
+    cerr<<"mm: total profit "<<fmt_half(total2)<<" = spread earned "<<fmt_half(spread2)<<" + inventory profit "<<fmt_half(total2-spread2)<<"\n";
+    cerr<<"mm: average markout in ticks (quantity-weighted, positive = price moved against the market maker):";
+    const char *names[3]={"1s","10s","60s"};
+    for(int h=0;h<3;h++){
+        cerr<<' '<<names[h]<<' ';
+        if(known_qty[h]>0){
+            cerr<<setprecision(3)<<adverse2[h]/(2.0*known_qty[h]);
+        }
+        else{
+            cerr<<"n/a";
+        }
+        cerr<<" ("<<known_fills[h]<<" fills)";
+    }
+    cerr<<"\n";
+    cerr<<"mm: max drawdown "<<fmt_half(drawdown2)<<" (per-second profit series)\n";
     return 0;
 }

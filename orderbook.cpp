@@ -359,6 +359,41 @@ long long OrderBook::quantity_at(Side side,long long price) const{
     }
     return total;
 }
+int OrderBook::orders_at(Side side,long long price) const{
+    if(price<1 or price>max_ticks){
+        return 0;
+    }
+    const Level &L=(side==Side::Buy?bids[price]:asks[price]);
+    int n=0;
+    for(int j=L.head;j!=-1;j=pool[j].next){
+        n++;
+    }
+    return n;
+}
+long long OrderBook::best_bid_below(long long price) const{
+    int seen=0;
+    for(long long p=top_bid;p>=1 and seen<count_bid;p--){
+        if(p<price and bids[p].head!=-1){
+            return p;
+        }
+        for(int j=bids[p].head;j!=-1;j=pool[j].next){
+            seen++;
+        }
+    }
+    return none;
+}
+long long OrderBook::best_ask_above(long long price) const{
+    int seen=0;
+    for(long long p=top_ask;p<=max_ticks and seen<count_ask;p++){
+        if(p>price and asks[p].head!=-1){
+            return p;
+        }
+        for(int j=asks[p].head;j!=-1;j=pool[j].next){
+            seen++;
+        }
+    }
+    return none;
+}
 void OrderBook::print_book() const{
     cout<<"BIDS:\n";
     for(int i=top_bid;i>=1;i--){

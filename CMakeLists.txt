@@ -20,6 +20,7 @@ set(PROGRAMS
     gen:gen.cpp
     gen_deep:gen_deep.cpp
     sim:sim.cpp:orderbook.cpp
+    book_test:book_test.cpp:orderbook.cpp
 )
 
 foreach(entry IN LISTS PROGRAMS)

@@ -2,6 +2,8 @@
 """run_tests.py: run every tests/*.txt through ob and compare with its .expected file.
 
 Python 3 standard library only. Build first with CMake (see README.md).
+Also runs build/book_test, which checks OrderBook queries that the input
+format cannot reach (best_bid_below, best_ask_above, orders_at).
 Only stdout is compared; the timing lines on stderr are ignored.
 A test also fails if ob exits non-zero or crashes (for example a sanitizer
 error); its stderr is then printed.
@@ -91,6 +93,20 @@ def main():
             print(f"  first difference at line {i + 1}")
             print(f"  expected: {show(expected[i] if i < len(expected) else None)}")
             print(f"  actual:   {show(actual[i] if i < len(actual) else None)}")
+            failed += 1
+    book_test = find_exe("book_test")
+    try:
+        result = subprocess.run([str(book_test)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=TIMEOUT)
+    except subprocess.TimeoutExpired:
+        print(f"FAIL {book_test.name} (timed out after {TIMEOUT}s)")
+        result = None
+        failed += 1
+    if result is not None:
+        for line in split_lines(result.stdout):
+            print(line.decode("utf-8", errors="replace"))
+        if result.returncode != 0:
+            print(f"FAIL {book_test.name} ({describe_exit(result.returncode)})")
+            print_stderr(result.stderr)
             failed += 1
     if failed == 0:
         print("All tests passed")

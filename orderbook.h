@@ -46,6 +46,9 @@ public:
     long long best_bid() const;
     long long best_ask() const;
     long long quantity_at(Side side,long long price) const;
+    int orders_at(Side side,long long price) const;
+    long long best_bid_below(long long price) const;
+    long long best_ask_above(long long price) const;
     void print_book() const;
 private:
     struct Node{
