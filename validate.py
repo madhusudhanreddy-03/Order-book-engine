@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""validate.py <TICKER> <seeds> [label]: compare the simulator with the real data.
+"""validate.py <TICKER> <seeds> [label] [--params FILE]: compare the simulator with the real data.
 
-Runs build/sim with data/calib/<TICKER>.params for seeds 1..N over 3600
+Runs build/sim with data/calib/<TICKER>.params (or FILE) for seeds 1..N over 3600
 simulated seconds, measures every <prefix>_message.csv and the real LOBSTER
 file in data/lobster/ with the same calibrate.py code, and prints each target statistic
 for the real data next to the simulated mean +- standard error across seeds.
@@ -86,6 +86,12 @@ FLOW = [
 ]
 
 
+ADVERSE = [(f"Mid move vs resting, {name}, {h} s (ticks)", lambda r, k=key, i=i: r["adverse_move"][k]["mean_ticks"][i], "num")
+           for key, name in (("all", "all"), ("big", "aggr > median"), ("small", "aggr <= median"))
+           for i, h in enumerate(calibrate.ADVERSE_HORIZONS)]
+ADVERSE.append(("Aggressor size median (these executions)", pick("adverse_move", "aggressor_median"), "num"))
+
+
 def fmt(v, kind):
     if v is None:
         return "-"
@@ -143,8 +149,16 @@ def table(title, rows, real, sims):
 
 
 def main():
+    params = None
+    if "--params" in sys.argv:
+        i = sys.argv.index("--params")
+        if i + 1 >= len(sys.argv):
+            print("--params needs a file")
+            sys.exit(1)
+        params = Path(sys.argv[i + 1]).resolve()
+        del sys.argv[i:i + 2]
     if len(sys.argv) not in (3, 4) or not sys.argv[2].isdigit() or int(sys.argv[2]) < 1:
-        print("usage: python validate.py <TICKER> <seeds> [label]")
+        print("usage: python validate.py <TICKER> <seeds> [label] [--params FILE]")
         sys.exit(1)
     ticker = sys.argv[1]
     seeds = int(sys.argv[2])
@@ -152,9 +166,9 @@ def main():
     if label is not None and not all(c.isalnum() or c in "-_." for c in label):
         print("label may only contain letters, digits, '-', '_' and '.'")
         sys.exit(1)
-    params = CALIB / f"{ticker}.params"
+    params = params or CALIB / f"{ticker}.params"
     if not params.is_file():
-        print(f"{params.relative_to(ROOT)} not found; run python calibrate.py first")
+        print(f"{params} not found; run python calibrate.py first")
         sys.exit(1)
     real_files = sorted(f for f in calibrate.LOBSTER.glob(f"{ticker}_*_message_50.csv") if calibrate.NAME.match(f.name))
     if len(real_files) != 1:
@@ -172,10 +186,12 @@ def main():
         sims = list(ex.map(measure, [(p, ticker) for p in prefixes]))
         real = real_job.result()
     name = f" ({label})" if label else ""
-    lines = [f"{ticker}{name}: real {real['source']} vs {seeds} simulated hours (after calibrate.py's {calibrate.WARMUP:.0f} s warm-up)", ""]
+    lines = [f"{ticker}{name}: real {real['source']} vs {seeds} simulated hours from {params.name} (after calibrate.py's {calibrate.WARMUP:.0f} s warm-up)", ""]
     lines += table("Target statistic", TARGETS, real, sims)
     lines.append("")
     lines += table("Order flow (inputs, for reference)", FLOW, real, sims)
+    lines.append("")
+    lines += table("Mid move against resting orders after executions (qty-weighted)", ADVERSE, real, sims)
     text = "\n".join(lines) + "\n"
     print()
     print(text, end="")

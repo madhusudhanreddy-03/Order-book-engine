@@ -29,6 +29,8 @@ MOVE_DIST = [(0, 0), (1, 2), (3, 5), (6, 1000000)]
 MOVE_WINDOWS = [(0.0, 0.01), (0.01, 0.1), (0.1, 1.0)]
 PLACEBO_STEP = 1.0
 QUIET = 1.0
+ADVERSE_HORIZONS = [0, 1, 5, 10, 30, 60]
+ADVERSE_BLOCK = 300.0
 PLACE_BUCKETS = [("improve", -1000000, -1), ("join", 0, 0), ("behind 1-2", 1, 2), ("behind 3-5", 3, 5), ("behind 6-20", 6, 20), ("behind 21+", 21, 1000000)]
 
 
@@ -395,6 +397,58 @@ def life_hist(lives):
     }
 
 
+def adverse_moves(execs, aggressor, mid_t, mid_v, start, end):
+    """Move of the mid against the resting side of each visible execution, in ticks, weighted by executed quantity.
+
+    The mid at execution is the one in force just before the aggressive order's first fill; the later mid is the one in
+    force at t + h (h = 0: just after every event with the execution's timestamp). Only executions from start to end - max(h) with a two-sided book at every point are used, so every
+    horizon uses the same executions. Standard errors are a jackknife over ADVERSE_BLOCK-second blocks of execution time.
+    """
+    last = ADVERSE_HORIZONS[-1]
+    rows = []
+    dropped = 0
+    for t, q, direction, m0, agg in execs:
+        if t < start or t > end - last:
+            continue
+        later = [mid_v[bisect.bisect_right(mid_t, t + h) - 1] for h in ADVERSE_HORIZONS]
+        if m0 is None or any(math.isnan(m) for m in later):
+            dropped += 1
+            continue
+        rows.append((int((t - start) // ADVERSE_BLOCK), q, agg, [(m0 - m) if direction == 1 else (m - m0) for m in later]))
+    sizes = sorted(aggressor[a] for a in {r[2] for r in rows})
+    med = rank(sizes, 0.5)
+
+    def stats(sel):
+        qty = sum(r[1] for r in sel)
+        blocks = sorted({r[0] for r in sel})
+        means, ses = [], []
+        for i in range(len(ADVERSE_HORIZONS)):
+            num = sum(r[1] * r[3][i] for r in sel)
+            means.append(num / qty if qty else None)
+            if len(blocks) < 2:
+                ses.append(None)
+                continue
+            bq = Counter()
+            bn = Counter()
+            for r in sel:
+                bq[r[0]] += r[1]
+                bn[r[0]] += r[1] * r[3][i]
+            jack = [(num - bn[b]) / (qty - bq[b]) for b in blocks if qty - bq[b] > 0]
+            jm = sum(jack) / len(jack)
+            ses.append(math.sqrt((len(jack) - 1) / len(jack) * sum((x - jm) ** 2 for x in jack)))
+        return {"executions": len(sel), "aggressors": len({r[2] for r in sel}), "qty": qty, "mean_ticks": means, "block_se_ticks": ses}
+
+    return {
+        "horizons_s": ADVERSE_HORIZONS,
+        "window": [start, end - last],
+        "dropped_one_side_empty": dropped,
+        "aggressor_median": med,
+        "all": stats(rows),
+        "big": stats([r for r in rows if aggressor[r[2]] > med]),
+        "small": stats([r for r in rows if aggressor[r[2]] <= med]),
+    }
+
+
 def calibrate(path):
     m = NAME.match(path.name)
     return measure(path, m.group(1), m.group(2), int(m.group(3)) / 1000, int(m.group(4)) / 1000)
@@ -411,6 +465,10 @@ def measure(path, ticker, date, origin, end):
     exec_sizes = []
     aggressor = []
     last_exec = None
+    exec_mid = None
+    execs = []
+    mid_t = array("d", [origin])
+    mid_v = array("d", [math.nan])
     lives = []
     lives_by_place = []
     fate = Counter()
@@ -451,6 +509,8 @@ def measure(path, ticker, date, origin, end):
                 else:
                     aggressor.append(size)
                     flow.aggressor_start(t, direction, st)
+                    exec_mid = None if st[0] is None or st[1] is None else (st[0] + st[1]) / 2
+                execs.append((t, size, direction, exec_mid, len(aggressor) - 1))
                 last_exec = key
             else:
                 last_exec = None
@@ -493,6 +553,10 @@ def measure(path, ticker, date, origin, end):
                         o[4] = True
             prev = st
             st = book.state()
+            m = math.nan if st[0] is None or st[1] is None else (st[0] + st[1]) / 2
+            if not (m == mid_v[-1] or (math.isnan(m) and math.isnan(mid_v[-1]))):
+                mid_t.append(t)
+                mid_v.append(m)
             up = flow.transition(t, etype, prev, st)
             if up is not None:
                 snaps.append((t, up, *snapshot(orders, st, up)))
@@ -576,6 +640,7 @@ def measure(path, ticker, date, origin, end):
         },
         "targets": {k: after[k] for k in ("spread", "mid_change", "best_depth", "queue_at_trade")},
         "warmup_effect": {k: {"all_events": a[k], "after_warmup": b[k]} for k in a},
+        "adverse_move": adverse_moves(execs, aggressor, mid_t, mid_v, origin + WARMUP, end),
     }
 
 
@@ -812,6 +877,16 @@ def main():
             if x != y:
                 changed.append(f"{k} {fmt_num(x, 4)} -> {fmt_num(y, 4)}")
         print(f"  {r['ticker']}: " + ("; ".join(changed) if changed else "no change"))
+    print()
+    print("Move of the mid against the resting order after each visible execution, ticks, weighted by executed quantity"
+          f" (+ = resting order lost; +- = jackknife s.e. over {ADVERSE_BLOCK:g} s blocks):")
+    for r in res:
+        a = r["adverse_move"]
+        print(f"  {r['ticker']}: aggressor size median {a['aggressor_median']}, {a['dropped_one_side_empty']} executions dropped (one side empty)")
+        print(f"    {'group':22s} {'execs':>6s} " + " ".join(f"{str(h) + ' s':>14s}" for h in a["horizons_s"]))
+        for key, name in (("all", "all"), ("big", f"aggressor > {a['aggressor_median']}"), ("small", f"aggressor <= {a['aggressor_median']}")):
+            g = a[key]
+            print(f"    {name:22s} {g['executions']:6d} " + " ".join(f"{fmt_num(m, 3)} +- {fmt_num(e, 3)}".rjust(14) for m, e in zip(g["mean_ticks"], g["block_se_ticks"])))
 
 
 if __name__ == "__main__":
