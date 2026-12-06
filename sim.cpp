@@ -812,6 +812,7 @@ int main(int argc,char**argv){
     long long seg_cancels=0;
     long long react_moves=0;
     long long moves_to_best=0;
+    long long same_price_moves=0;
     long long last_mid=-1;
     double last_move_t=-INFINITY;
     long long moves=0;
@@ -1241,8 +1242,15 @@ int main(int argc,char**argv){
             spread=max(1LL,buy?other-own:own-other);
         }
         int qty=remaining[id];
-        orders<<"MODIFY "<<id<<' '<<qty<<' '<<formatPrice(price)<<'\n';
         size_t before=ob.trades().size();
+        if(price==old_price){
+            orders<<"MODIFY "<<id<<' '<<qty+1<<' '<<formatPrice(price)<<'\n';
+            if(ob.modify(id,qty+1,price)!=ModifyResult::ok){
+                fail("move of order #"+to_string(id)+" was rejected or traded");
+            }
+            same_price_moves++;
+        }
+        orders<<"MODIFY "<<id<<' '<<qty<<' '<<formatPrice(price)<<'\n';
         if(ob.modify(id,qty,price)!=ModifyResult::ok or ob.trades().size()!=before){
             fail("move of order #"+to_string(id)+" was rejected or traded");
         }
@@ -1547,7 +1555,7 @@ int main(int argc,char**argv){
         cerr<<"sim: "<<replace_scheduled<<" re-placements scheduled after cancels near the best, "<<replace_placed<<" placed, "<<replaces.size()<<" still due at the end\n";
     }
     if(v8){
-        cerr<<"sim: "<<seg_moves<<" scheduled moves, "<<seg_cancels<<" scheduled final cancels, "<<react_moves<<" extra moves after mid moves, "<<moves_to_best<<" moves would have crossed and went to their own best\n";
+        cerr<<"sim: "<<seg_moves<<" scheduled moves, "<<seg_cancels<<" scheduled final cancels, "<<react_moves<<" extra moves after mid moves, "<<moves_to_best<<" moves would have crossed and went to their own best, "<<same_price_moves<<" moves kept their price and went to the back of the queue\n";
     }
     cerr<<"sim: "<<moves<<" mid-price moves, "<<examined<<" resting orders examined ("<<setprecision(1)<<(moves?(double)examined/moves:0.0)<<" per move), "<<extra_scheduled<<" extra cancels scheduled, "<<extra_cancels<<" carried out\n";
     if(!mm.on){
