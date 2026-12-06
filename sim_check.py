@@ -3,26 +3,35 @@
 and check the market maker's accounting.
 
 Python 3 standard library only. Build first with CMake (see README.md).
-Runs build/sim, seed 1, for 600 simulated seconds, ten times: with
+Runs build/sim, seed 1, for 600 simulated seconds, twelve times: with
 tests/sim_MSFT_v4.params, tests/sim_MSFT_v5.params, tests/sim_MSFT_v6.params,
 tests/sim_MSFT_v7.params and tests/sim_MSFT_v8.params, each without and with
-the market maker (different market maker settings in the runs). For
+the market maker (different market maker settings in the runs), plus two v6
+runs with the 2012 Nasdaq fees (rebate=0.0029 take_fee=0.0030), the second
+also with the informed-flow stress test at its v6 1x level (informed.py). For
 every run it feeds <prefix>_orders.txt to build/ob and build/brute and
 compares their TRADE lines, in order, with <prefix>_trades.txt (the trades the
 simulator got from the OrderBook class). Messages only the engines print
 (failed cancels) and the final book are ignored.
 
-It also checks that passing mm=0 (with other market maker settings) gives
-byte-identical output to passing no market maker arguments, and, for the
-market maker runs, that:
+It also checks that passing mm=0 (with other market maker settings, fees and
+informed=0) gives byte-identical output to passing no market maker arguments,
+that rebate=0 take_fee=0 informed=0 give byte-identical output (all six files
+and stderr) to leaving them out in the market maker runs without fees, and,
+for the market maker runs, that:
   - the fills in <prefix>_mm_fills.csv are exactly the trades in
     <prefix>_trades.txt that involve the market maker's order ids (listed in
     <prefix>_mm_orders.csv), in the same order, and none is with itself;
   - inventory equals the sum of signed fills and never exceeds the limit;
   - cash equals the sum of signed fill values;
-  - in the last row of <prefix>_mm_pnl.csv, cash + inventory x mid equals the
-    profit exactly, and the summary on stderr reports the same inventory,
-    cash, mid and profit, with spread earned + inventory profit = profit.
+  - in every row of <prefix>_mm_pnl.csv, cash + inventory x mid equals the
+    profit exactly, and in the last row and in the summary on stderr the
+    inventory, cash, mid and profit match the fills, with spread earned +
+    inventory profit = gross trading profit;
+  - with fees, rebates = rebate x passive quantity and fees = take_fee x taker
+    quantity (from the fills file's taker column), cash includes them, and
+    net profit = gross trading profit + rebates - fees, in every row and in the
+    summary. Money is counted in exact units of $0.0001.
 Exits with 1 on any difference, or if a program exits non-zero or crashes
 (for example a sanitizer error).
 
@@ -51,6 +60,10 @@ TIMEOUT = 120  # seconds per program run
 BUILD_HINT = 'Build first: cmake -S . -B build -G "MinGW Makefiles" then cmake --build build'
 MM_EAGER = ["mm=1", "offset=0", "size=100", "skew=0.5", "limit=1000", "policy=eager"]
 MM_PATIENT = ["mm=1", "offset=0", "size=100", "skew=0.2", "limit=300", "policy=patient", "tol=1", "latency=50"]
+FEES = ["rebate=0.0029", "take_fee=0.0030"]
+SIGMA = "sigma=0.4004"  # real MSFT 10-second mid std 1.2663 / sqrt(10), see informed.py
+INFORMED_V6_1X = ["informed=1", SIGMA]  # stress test, not part of the validated simulator; v6 1x level from informed.py
+ZERO = ["rebate=0", "take_fee=0", "informed=0", SIGMA]
 RUNS = [
     ("v4", "sim_MSFT_v4.params", []),
     ("v5", "sim_MSFT_v5.params", []),
@@ -62,9 +75,12 @@ RUNS = [
     ("v6_mm_eager", "sim_MSFT_v6.params", MM_EAGER),
     ("v7_mm_patient", "sim_MSFT_v7.params", MM_PATIENT),
     ("v8_mm_patient", "sim_MSFT_v8.params", MM_PATIENT),
+    ("v6_mm_patient_fees", "sim_MSFT_v6.params", MM_PATIENT + FEES),
+    ("v6_mm_eager_fees_informed", "sim_MSFT_v6.params", MM_EAGER + FEES + INFORMED_V6_1X),
 ]
-MM_OFF = ["mm=0", "offset=2", "size=50", "skew=1", "limit=10", "policy=patient", "tol=3", "latency=7"]
+MM_OFF = ["mm=0", "offset=2", "size=50", "skew=1", "limit=10", "policy=patient", "tol=3", "latency=7"] + FEES + ["informed=0", SIGMA]
 OUTPUTS = ["_orders.txt", "_trades.txt", "_message.csv"]
+MM_OUTPUTS = OUTPUTS + ["_mm_orders.csv", "_mm_pnl.csv", "_mm_fills.csv"]
 TRADE_RE = re.compile(r"TRADE buy #(\d+) sell #(\d+) (\d+) @ (\S+)$")
 
 
@@ -152,7 +168,10 @@ def summary_value(stderr, pattern):
 
 def check_mm(label, prefix, extra, stderr):
     errors = []
-    limit = int(dict(a.split("=", 1) for a in extra).get("limit", "1000"))
+    opts = dict(a.split("=", 1) for a in extra)
+    limit = int(opts.get("limit", "1000"))
+    rebate, take_fee = Decimal(opts.get("rebate", "0")), Decimal(opts.get("take_fee", "0"))
+    fees = rebate > 0 or take_fee > 0
     mm_side = {int(r["order_id"]): r["side"] for r in read_csv(f"{prefix}_mm_orders.csv")}
     expected = []
     for line in split_lines(Path(f"{prefix}_trades.txt").read_bytes()):
@@ -187,45 +206,75 @@ def check_mm(label, prefix, extra, stderr):
         max_inventory = max(max_inventory, abs(inventory))
     if max_inventory > limit:
         errors.append(f"inventory reached {max_inventory}, above the limit {limit}")
+    # Rebates on passive fills and fees on taker fills, from the fills file's taker column; zero without fees.
+    passive_qty = sum(int(r["qty"]) for r in fills if r["taker"] == "0")
+    taker_qty = sum(int(r["qty"]) for r in fills if r["taker"] == "1")
+    rebates, paid = rebate * passive_qty, take_fee * taker_qty
+    net_cash = cash + rebates - paid
     pnl = read_csv(f"{prefix}_mm_pnl.csv")
     if len(pnl) != SECONDS:
         errors.append(f"{len(pnl)} rows in the profit file, expected {SECONDS}")
+    for row in pnl:
+        row_cash, row_inventory, row_mid, row_profit = Decimal(row["cash"]), int(row["inventory"]), Decimal(row["mid"]), Decimal(row["profit"])
+        if row_cash + row_inventory * row_mid != row_profit:
+            errors.append(f"at {row['time']}: cash {row_cash} + inventory {row_inventory} x mid {row_mid} = {row_cash + row_inventory * row_mid}, profit file says {row_profit}")
+            break
+        if fees and Decimal(row["gross_profit"]) + Decimal(row["rebates"]) - Decimal(row["fees"]) != row_profit:
+            errors.append(f"at {row['time']}: gross profit {row['gross_profit']} + rebates {row['rebates']} - fees {row['fees']} differs from profit {row_profit}")
+            break
     if pnl:
         last = pnl[-1]
         last_cash, last_inventory, last_mid, last_profit = Decimal(last["cash"]), int(last["inventory"]), Decimal(last["mid"]), Decimal(last["profit"])
+        gross = cash + inventory * last_mid
         if last_inventory != inventory:
             errors.append(f"final inventory {last_inventory} in the profit file, sum of signed fills is {inventory}")
-        if last_cash != cash:
-            errors.append(f"final cash {last_cash} in the profit file, sum of signed fill values is {cash}")
-        if last_cash + last_inventory * last_mid != last_profit:
-            errors.append(f"cash {last_cash} + inventory {last_inventory} x mid {last_mid} = {last_cash + last_inventory * last_mid}, profit file says {last_profit}")
+        if last_cash != net_cash:
+            errors.append(f"final cash {last_cash} in the profit file, sum of signed fill values + rebates - fees is {net_cash}")
+        if fees:
+            if Decimal(last["rebates"]) != rebates or Decimal(last["fees"]) != paid:
+                errors.append(f"final rebates {last['rebates']} and fees {last['fees']} in the profit file, expected {rebates} and {paid}")
+            if Decimal(last["gross_profit"]) != gross:
+                errors.append(f"final gross profit {last['gross_profit']} in the profit file, sum of signed fill values + inventory x mid is {gross}")
         reported = {
             "inventory": summary_value(stderr, r"mm: final inventory (-?\d+)"),
             "cash": summary_value(stderr, r"mm: cash (-?[\d.]+),"),
             "mid": summary_value(stderr, r"final mid (-?[\d.]+)"),
-            "profit": summary_value(stderr, r"mm: total profit (-?[\d.]+)"),
             "spread": summary_value(stderr, r"spread earned (-?[\d.]+)"),
             "inventory profit": summary_value(stderr, r"inventory profit (-?[\d.]+)"),
         }
+        if fees:
+            reported["gross"] = summary_value(stderr, r"mm: gross trading profit (-?[\d.]+)")
+            reported["rebates"] = summary_value(stderr, r"mm: rebates earned (-?[\d.]+)")
+            reported["fees"] = summary_value(stderr, r"fees paid (-?[\d.]+)")
+            reported["profit"] = summary_value(stderr, r"mm: net profit (-?[\d.]+)")
+        else:
+            reported["gross"] = reported["profit"] = summary_value(stderr, r"mm: total profit (-?[\d.]+)")
         if None in reported.values():
             errors.append("summary on stderr is missing a value: " + ", ".join(k for k, v in reported.items() if v is None))
         else:
             if int(reported["inventory"]) != inventory:
                 errors.append(f"summary says final inventory {reported['inventory']}, sum of signed fills is {inventory}")
-            if Decimal(reported["cash"]) != cash or Decimal(reported["mid"]) != last_mid:
-                errors.append(f"summary says cash {reported['cash']} and mid {reported['mid']}, expected {cash} and {last_mid}")
-            if Decimal(reported["profit"]) != cash + inventory * last_mid:
-                errors.append(f"summary says profit {reported['profit']}, cash + inventory x final mid = {cash + inventory * last_mid}")
-            if Decimal(reported["spread"]) + Decimal(reported["inventory profit"]) != Decimal(reported["profit"]):
-                errors.append("spread earned + inventory profit differs from total profit")
+            if Decimal(reported["cash"]) != net_cash or Decimal(reported["mid"]) != last_mid:
+                errors.append(f"summary says cash {reported['cash']} and mid {reported['mid']}, expected {net_cash} and {last_mid}")
+            if Decimal(reported["gross"]) != gross:
+                errors.append(f"summary says gross trading profit {reported['gross']}, sum of signed fill values + inventory x final mid = {gross}")
+            if Decimal(reported["spread"]) + Decimal(reported["inventory profit"]) != Decimal(reported["gross"]):
+                errors.append("spread earned + inventory profit differs from the gross trading profit")
+            if fees and (Decimal(reported["rebates"]) != rebates or Decimal(reported["fees"]) != paid):
+                errors.append(f"summary says rebates {reported['rebates']} and fees {reported['fees']}, expected {rebates} and {paid}")
+            if Decimal(reported["profit"]) != net_cash + inventory * last_mid or Decimal(reported["profit"]) != last_profit:
+                errors.append(f"summary says profit {reported['profit']}, cash + inventory x final mid = {net_cash + inventory * last_mid}, profit file says {last_profit}")
+            if Decimal(reported["profit"]) != Decimal(reported["gross"]) + Decimal(reported.get("rebates") or 0) - Decimal(reported.get("fees") or 0):
+                errors.append("gross trading profit + rebates - fees differs from the net profit")
     if errors:
         print(f"FAIL {label} market maker accounting")
         for e in errors:
             print("  " + e)
         return 1
     taker = sum(r["taker"] == "1" for r in fills)
+    fee_text = f"; net {net_cash + inventory * last_mid} = gross {gross} + rebates {rebates} - fees {paid}" if fees else ""
     print(f"PASS {label} market maker: {len(actual)} fills ({taker} as taker) match the trades file, "
-          f"inventory {inventory} (max {max_inventory} of {limit}), profit {cash + inventory * last_mid} = cash + inventory x mid")
+          f"inventory {inventory} (max {max_inventory} of {limit}), profit {net_cash + inventory * last_mid} = cash + inventory x mid{fee_text}")
     return 0
 
 
@@ -247,6 +296,19 @@ def main():
         failed += check_engines(label, engines, prefix)
         if extra:
             failed += check_mm(label, prefix, extra, stderr)
+            if any(a.split("=", 1)[0] in ("rebate", "take_fee", "informed") for a in extra):
+                continue
+            zero_prefix = OUT / f"check_{label}_zero_seed{SEED}_{SECONDS}s"
+            zero_stderr = run_sim(sim, params, zero_prefix, extra + ZERO)
+            if zero_stderr is None:
+                failed += 1
+                continue
+            same = [Path(f"{prefix}{s}").read_bytes() == Path(f"{zero_prefix}{s}").read_bytes() for s in MM_OUTPUTS]
+            if all(same) and zero_stderr == stderr:
+                print(f"PASS {label}: rebate=0 take_fee=0 informed=0 output is byte-identical to leaving them out")
+            else:
+                print(f"FAIL {label}: rebate=0 take_fee=0 informed=0 output differs in " + ", ".join([s for s, ok in zip(MM_OUTPUTS, same) if not ok] + ([] if zero_stderr == stderr else ["stderr"])))
+                failed += 1
         else:
             off_prefix = OUT / f"check_{label}_mm0_seed{SEED}_{SECONDS}s"
             if run_sim(sim, params, off_prefix, MM_OFF) is None:
@@ -254,7 +316,7 @@ def main():
                 continue
             same = [Path(f"{prefix}{s}").read_bytes() == Path(f"{off_prefix}{s}").read_bytes() for s in OUTPUTS]
             if all(same):
-                print(f"PASS {label}: mm=0 output is byte-identical to no market maker arguments")
+                print(f"PASS {label}: mm=0 (with rebate, take_fee and informed=0) output is byte-identical to no market maker arguments")
             else:
                 print(f"FAIL {label}: mm=0 output differs in " + ", ".join(s for s, ok in zip(OUTPUTS, same) if not ok))
                 failed += 1

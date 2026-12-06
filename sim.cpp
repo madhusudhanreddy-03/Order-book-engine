@@ -7,6 +7,9 @@ const double open_time=34200.0;
 const long long start_price=3100;
 const double safety=2.5;
 const int capacity_margin=1000;
+const long long money_per_dollar=10000;
+const long long money_per_tick=money_per_dollar/ticks_per_rupee;
+const long long money_per_half=money_per_tick/2;
 
 struct Hist{
     vector<double>value;
@@ -101,6 +104,13 @@ struct MMConfig{
     bool patient=false;
     long long tol=0;
     double latency=0;
+    long long rebate=0;
+    long long take_fee=0;
+};
+struct Informed{
+    double fraction=0;
+    double sigma=0;
+    bool sigma_set=false;
 };
 struct MMQuote{
     int id=0;
@@ -124,6 +134,7 @@ struct MMTrigger{
     long long ask;
 };
 mt19937_64 background_rng;
+mt19937_64 informed_rng;
 [[noreturn]] void fail(const string &msg){
     cerr<<"sim: "<<msg<<'\n';
     exit(1);
@@ -137,6 +148,33 @@ string fmt_half(long long h){
         frac='0'+frac;
     }
     return sign+to_string(m/1000)+'.'+frac;
+}
+string fmt_money(long long u){
+    string sign=u<0?"-":"";
+    u=llabs(u);
+    string frac=to_string(u%money_per_dollar);
+    while(frac.size()<4){
+        frac='0'+frac;
+    }
+    return sign+to_string(u/money_per_dollar)+'.'+frac;
+}
+bool parse_money(const string &s,long long &v){
+    size_t dot=s.find('.');
+    string whole=s.substr(0,dot);
+    string frac=dot==string::npos?"":s.substr(dot+1);
+    if(whole.size()+frac.size()==0 or whole.size()>4 or frac.size()>4){
+        return false;
+    }
+    for(char ch:whole+frac){
+        if(!isdigit((unsigned char)ch)){
+            return false;
+        }
+    }
+    while(frac.size()<4){
+        frac+='0';
+    }
+    v=stoll("0"+whole)*money_per_dollar+stoll(frac);
+    return true;
 }
 bool parse_ll(const string &s,long long &v){
     size_t used=0;
@@ -158,7 +196,7 @@ bool parse_double(const string &s,double &v){
     }
     return !s.empty() and used==s.size() and isfinite(v);
 }
-MMConfig read_mm(int argc,char**argv){
+MMConfig read_mm(int argc,char**argv,Informed &inf){
     MMConfig c;
     set<string>seen;
     for(int i=5;i<argc;i++){
@@ -207,17 +245,45 @@ MMConfig read_mm(int argc,char**argv){
             ok=parse_double(value,x) and x>=0 and x<=1e9;
             c.latency=x;
         }
+        else if(key=="rebate"){
+            ok=parse_money(value,n) and n<=money_per_dollar;
+            c.rebate=n;
+        }
+        else if(key=="take_fee"){
+            ok=parse_money(value,n) and n<=money_per_dollar;
+            c.take_fee=n;
+        }
+        else if(key=="informed"){
+            ok=parse_double(value,x) and x>=0 and x<=1;
+            inf.fraction=x;
+        }
+        else if(key=="sigma"){
+            ok=parse_double(value,x) and x>=0 and x<=1000000;
+            inf.sigma=x;
+            inf.sigma_set=true;
+        }
         else{
-            fail("unknown market maker argument '"+key+"' (known: mm offset size skew limit policy tol latency)");
+            fail("unknown argument '"+key+"' (known: mm offset size skew limit policy tol latency rebate take_fee informed sigma)");
         }
         if(!ok){
-            fail("bad value '"+value+"' for market maker argument '"+key+"'");
+            fail("bad value '"+value+"' for argument '"+key+"'");
         }
+    }
+    if(inf.fraction>0 and !inf.sigma_set){
+        fail("informed= needs sigma=<ticks per square root second>");
     }
     return c;
 }
 double uniform01(){
     return (background_rng()>>11)*(1.0/9007199254740992.0);
+}
+double informed_uniform(){
+    return (informed_rng()>>11)*(1.0/9007199254740992.0);
+}
+double informed_normal(){
+    double u=informed_uniform();
+    double v=informed_uniform();
+    return sqrt(-2*log(1.0-u))*cos(2*acos(-1.0)*v);
 }
 double exponential(double rate){
     if(rate<=0){
@@ -675,7 +741,7 @@ Params read_params(const string &path){
 }
 int main(int argc,char**argv){
     if(argc<5){
-        cerr<<"usage: sim <params file> <seed> <seconds> <out prefix> [mm=1 offset=0 size=100 skew=0 limit=1000 policy=eager|patient tol=0 latency=0]\n";
+        cerr<<"usage: sim <params file> <seed> <seconds> <out prefix> [mm=1 offset=0 size=100 skew=0 limit=1000 policy=eager|patient tol=0 latency=0 rebate=0 take_fee=0] [informed=0 sigma=<ticks per sqrt s>]\n";
         return 1;
     }
     Params p=read_params(argv[1]);
@@ -703,8 +769,11 @@ int main(int argc,char**argv){
     if(used!=seconds_str.size() or !(seconds>0) or !isfinite(seconds)){
         fail("seconds must be a positive number, got '"+seconds_str+"'");
     }
-    MMConfig mm=read_mm(argc,argv);
+    Informed inf;
+    MMConfig mm=read_mm(argc,argv,inf);
     background_rng.seed(seed);
+    seed_seq informed_seed{(unsigned)(seed&0xffffffffULL),(unsigned)(seed>>32),0x696e66u};
+    informed_rng.seed(informed_seed);
     double end_time=warmup+seconds;
     double expected=(p.new_rate+p.aggressive_rate)*end_time;
     double factor=mm.on?2*safety:safety;
@@ -869,6 +938,46 @@ int main(int argc,char**argv){
     long long parents=0;
     long long pieces_sent=0;
     long long pieces_skipped=0;
+    bool informing=inf.fraction>0;
+    bool true_started=false;
+    double true_price=0;
+    double true_t=0;
+    double true_gap_sum=0;
+    long long informed_seen=0;
+    long long informed_orders=0;
+    long long informed_flipped=0;
+    long long informed_ties=0;
+    auto informed_side=[&](double now,long long b,long long a,bool buy){
+        double z=informed_normal();
+        double u=informed_uniform();
+        if(b==OrderBook::none or a==OrderBook::none){
+            return buy;
+        }
+        double mid=(b+a)/2.0;
+        if(!true_started){
+            true_started=true;
+            true_price=mid;
+        }
+        else{
+            true_price+=inf.sigma*sqrt(now-true_t)*z;
+        }
+        true_t=now;
+        informed_seen++;
+        true_gap_sum+=fabs(true_price-mid);
+        if(u>=inf.fraction){
+            return buy;
+        }
+        informed_orders++;
+        if(true_price==mid){
+            informed_ties++;
+            return buy;
+        }
+        bool side=true_price>mid;
+        if(side!=buy){
+            informed_flipped++;
+        }
+        return side;
+    };
     bool replacing=p.replace_near>=0;
     priority_queue<tuple<double,long long,int,int,int>,vector<tuple<double,long long,int,int,int>>,greater<tuple<double,long long,int,int,int>>>replaces;
     long long replace_seq=0;
@@ -919,6 +1028,11 @@ int main(int argc,char**argv){
     long long peak2=0;
     long long drawdown2=0;
     long long profit2=0;
+    bool fees=mm.on and (mm.rebate>0 or mm.take_fee>0);
+    long long passive_qty=0;
+    long long taker_qty=0;
+    long long peak_net=0;
+    long long drawdown_net=0;
     long long next_second=1;
     long long whole_seconds=(long long)floor(seconds);
     size_t marked[3]={0,0,0};
@@ -933,7 +1047,7 @@ int main(int argc,char**argv){
             fail("cannot create market maker output files with prefix "+prefix);
         }
         mm_orders<<fixed<<setprecision(9)<<"time,order_id,side,price,qty,ahead\n";
-        mm_pnl<<fixed<<setprecision(9)<<"time,cash,inventory,mid,profit\n";
+        mm_pnl<<fixed<<setprecision(9)<<"time,cash,inventory,mid,profit"<<(fees?",gross_profit,rebates,fees":"")<<"\n";
     }
     auto stamp_of=[&](double t){
         return open_time+(t-warmup);
@@ -968,7 +1082,17 @@ int main(int argc,char**argv){
         profit2=2*cash+inv*m;
         peak2=max(peak2,profit2);
         drawdown2=max(drawdown2,peak2-profit2);
-        mm_pnl<<stamp_of(t)<<','<<fmt_half(2*cash)<<','<<inv<<','<<fmt_half(m)<<','<<fmt_half(profit2)<<'\n';
+        if(!fees){
+            mm_pnl<<stamp_of(t)<<','<<fmt_half(2*cash)<<','<<inv<<','<<fmt_half(m)<<','<<fmt_half(profit2)<<'\n';
+            return;
+        }
+        long long rebates=mm.rebate*passive_qty;
+        long long paid=mm.take_fee*taker_qty;
+        long long gross=profit2*money_per_half;
+        long long net=gross+rebates-paid;
+        peak_net=max(peak_net,net);
+        drawdown_net=max(drawdown_net,peak_net-net);
+        mm_pnl<<stamp_of(t)<<','<<fmt_money(cash*money_per_tick+rebates-paid)<<','<<inv<<','<<fmt_half(m)<<','<<fmt_money(net)<<','<<fmt_money(gross)<<','<<fmt_money(rebates)<<','<<fmt_money(paid)<<'\n';
     };
     auto advance=[&](double now,bool inclusive){
         for(int h=0;h<3;h++){
@@ -1006,6 +1130,10 @@ int main(int argc,char**argv){
         max_inv=max(max_inv,llabs(inv));
         if(taker){
             taker_fills++;
+            taker_qty+=qty;
+        }
+        else{
+            passive_qty+=qty;
         }
         MMFill f;
         f.t=t;
@@ -1407,6 +1535,9 @@ int main(int argc,char**argv){
         }
         else if(market){
             buy=uniform01()*(rate_buy+rate_sell)<rate_buy;
+            if(informing){
+                buy=informed_side(t,bid,ask,buy);
+            }
             if(bursts){
                 parents++;
                 int n=(int)llround(draw(p.burst_length));
@@ -1558,6 +1689,11 @@ int main(int argc,char**argv){
         cerr<<"sim: "<<seg_moves<<" scheduled moves, "<<seg_cancels<<" scheduled final cancels, "<<react_moves<<" extra moves after mid moves, "<<moves_to_best<<" moves would have crossed and went to their own best, "<<same_price_moves<<" moves kept their price and went to the back of the queue\n";
     }
     cerr<<"sim: "<<moves<<" mid-price moves, "<<examined<<" resting orders examined ("<<setprecision(1)<<(moves?(double)examined/moves:0.0)<<" per move), "<<extra_scheduled<<" extra cancels scheduled, "<<extra_cancels<<" carried out\n";
+    if(informing){
+        cerr<<"sim: STRESS TEST, not part of the validated simulator: informed flow, fraction "<<defaultfloat<<setprecision(10)<<inf.fraction<<", sigma "<<inf.sigma<<" ticks per square root second; ";
+        cerr<<informed_orders<<" of "<<informed_seen<<" aggressive parent orders with a two-sided book were informed ("<<informed_flipped<<" changed side, "<<informed_ties<<" kept it because the true price equalled the mid); ";
+        cerr<<"mean |true price - mid| at their arrivals "<<fixed<<setprecision(3)<<(informed_seen?true_gap_sum/informed_seen:0.0)<<" ticks\n";
+    }
     if(!mm.on){
         return 0;
     }
@@ -1595,8 +1731,19 @@ int main(int argc,char**argv){
     cerr<<"mm: "<<mm_placed<<" orders placed, "<<mm_cancels<<" cancels, "<<mm_modifies<<" quantity reductions, "<<mm_resting()<<" resting at end\n";
     cerr<<"mm: "<<fills.size()<<" fills ("<<fixed<<setprecision(1)<<fills.size()*3600.0/seconds<<" per hour, "<<taker_fills<<" as taker), buy volume "<<bought<<", sell volume "<<sold<<"\n";
     cerr<<"mm: final inventory "<<inv<<", max absolute inventory "<<max_inv<<"\n";
-    cerr<<"mm: cash "<<fmt_half(2*cash)<<", final mid "<<fmt_half(final_mid2)<<"\n";
-    cerr<<"mm: total profit "<<fmt_half(total2)<<" = spread earned "<<fmt_half(spread2)<<" + inventory profit "<<fmt_half(total2-spread2)<<"\n";
+    if(!fees){
+        cerr<<"mm: cash "<<fmt_half(2*cash)<<", final mid "<<fmt_half(final_mid2)<<"\n";
+        cerr<<"mm: total profit "<<fmt_half(total2)<<" = spread earned "<<fmt_half(spread2)<<" + inventory profit "<<fmt_half(total2-spread2)<<"\n";
+    }
+    else{
+        long long rebates=mm.rebate*passive_qty;
+        long long paid=mm.take_fee*taker_qty;
+        long long gross=total2*money_per_half;
+        cerr<<"mm: cash "<<fmt_money(cash*money_per_tick+rebates-paid)<<", final mid "<<fmt_half(final_mid2)<<" (cash includes rebates and fees)\n";
+        cerr<<"mm: gross trading profit "<<fmt_money(gross)<<" = spread earned "<<fmt_money(spread2*money_per_half)<<" + inventory profit "<<fmt_money(gross-spread2*money_per_half)<<"\n";
+        cerr<<"mm: rebates earned "<<fmt_money(rebates)<<" ("<<fmt_money(mm.rebate)<<" per share on "<<passive_qty<<" passive shares), fees paid "<<fmt_money(paid)<<" ("<<fmt_money(mm.take_fee)<<" per share on "<<taker_qty<<" shares taken)\n";
+        cerr<<"mm: net profit "<<fmt_money(gross+rebates-paid)<<" = gross trading profit "<<fmt_money(gross)<<" + rebates earned "<<fmt_money(rebates)<<" - fees paid "<<fmt_money(paid)<<"\n";
+    }
     cerr<<"mm: average markout in ticks (quantity-weighted, positive = price moved against the market maker):";
     const char *names[3]={"1s","10s","60s"};
     for(int h=0;h<3;h++){
@@ -1610,6 +1757,11 @@ int main(int argc,char**argv){
         cerr<<" ("<<known_fills[h]<<" fills)";
     }
     cerr<<"\n";
-    cerr<<"mm: max drawdown "<<fmt_half(drawdown2)<<" (per-second profit series)\n";
+    if(!fees){
+        cerr<<"mm: max drawdown "<<fmt_half(drawdown2)<<" (per-second profit series)\n";
+    }
+    else{
+        cerr<<"mm: max drawdown "<<fmt_money(drawdown_net)<<" (per-second net profit series)\n";
+    }
     return 0;
 }
