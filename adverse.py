@@ -12,7 +12,7 @@ PARAMS for seeds 1..N (default 20) over 3600 simulated seconds, all with calibra
 Real values carry a jackknife standard error over 300 s blocks where one is defined; simulated values are the mean
 +- standard error across seeds. The output is also written to data/sim/adverse_<TICKER>.txt (git-ignored).
 
-Example: python adverse.py MSFT --sim v5=data/calib/MSFT.params --sim v4=data/calib/MSFT_v4.params
+Example: python adverse.py MSFT --sim v5=data/calib/MSFT_v5.params --sim v6=data/calib/MSFT_v6.params --sim v7=data/calib/MSFT_v7.params
 """
 import argparse
 import math

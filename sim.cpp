@@ -32,6 +32,12 @@ struct MoveCancel{
     double whi;
     double rate;
 };
+struct ReplaceWindow{
+    double wlo;
+    double whi;
+    double prob=-1;
+    Hist delay;
+};
 struct RateBucket{
     long long lo;
     long long hi;
@@ -59,6 +65,10 @@ struct Params{
     Hist burst_gap;
     Hist burst_size_first;
     Hist burst_size_later;
+    long long replace_near=-1;
+    double replace_after_move=-1;
+    vector<ReplaceWindow>replace_win[2];
+    Hist replace_place[2];
 };
 struct MMConfig{
     bool on=false;
@@ -327,6 +337,46 @@ bool read_rate(istream &in,double &rate){
     }
     return (bool)(in>>rate) and rate>=0 and isfinite(rate);
 }
+int read_group(istream &in){
+    string g;
+    if(!(in>>g)){
+        return -1;
+    }
+    return g=="after_move"?0:g=="other"?1:-1;
+}
+ReplaceWindow *find_window(istream &in,Params &p){
+    int g=read_group(in);
+    double wlo=0;
+    double whi=0;
+    if(g<0 or !(in>>wlo>>whi) or !(wlo>=0) or !(whi>wlo) or !isfinite(whi)){
+        return nullptr;
+    }
+    for(auto &w:p.replace_win[g]){
+        if(w.wlo==wlo and w.whi==whi){
+            return &w;
+        }
+        if(wlo<w.whi and w.wlo<whi){
+            return nullptr;
+        }
+    }
+    p.replace_win[g].push_back(ReplaceWindow{wlo,whi,-1,Hist{}});
+    return &p.replace_win[g].back();
+}
+bool read_replace_prob(istream &in,Params &p){
+    ReplaceWindow *w=find_window(in,p);
+    if(w==nullptr or w->prob>=0){
+        return false;
+    }
+    return (bool)(in>>w->prob) and w->prob>=0 and w->prob<=1;
+}
+bool read_replace_delay(istream &in,Params &p){
+    ReplaceWindow *w=find_window(in,p);
+    return w!=nullptr and read_hist(in,w->delay,0);
+}
+bool read_replace_place(istream &in,Params &p){
+    int g=read_group(in);
+    return g>=0 and read_hist(in,p.replace_place[g],-max_ticks);
+}
 Params read_params(const string &path){
     ifstream in(path);
     if(!in){
@@ -402,6 +452,24 @@ Params read_params(const string &path){
         else if(name=="burst_size_later"){
             ok=read_hist(in,p.burst_size_later,1);
         }
+        else if(name=="burst_size_first_queue"){
+            ok=read_bucket_hist(in,p.burst_by_queue,1);
+        }
+        else if(name=="replace_near"){
+            ok=p.replace_near<0 and (bool)(in>>p.replace_near) and p.replace_near>=0 and p.replace_near<=max_ticks;
+        }
+        else if(name=="replace_after_move"){
+            ok=read_rate(in,p.replace_after_move);
+        }
+        else if(name=="replace_prob"){
+            ok=read_replace_prob(in,p);
+        }
+        else if(name=="replace_delay"){
+            ok=read_replace_delay(in,p);
+        }
+        else if(name=="replace_place"){
+            ok=read_replace_place(in,p);
+        }
         else{
             fail("unknown parameter '"+name+"' in "+path);
         }
@@ -419,6 +487,36 @@ Params read_params(const string &path){
     int burst_parts=(p.burst_rate>=0)+(!p.burst_length.value.empty())+(!p.burst_gap.value.empty())+(!p.burst_size_first.value.empty())+(!p.burst_size_later.value.empty());
     if((burst_parts!=0 and burst_parts!=5) or (burst_parts==0 and !p.burst_by_queue.empty())){
         fail("need all or none of burst_rate, burst_length, burst_gap, burst_size_first, burst_size_later (burst_rate_queue only with them) in "+path);
+    }
+    for(auto &b:p.burst_by_queue){
+        if(b.rate<0){
+            fail("burst_size_first_queue "+to_string(b.lo)+" "+to_string(b.hi)+" has no burst_rate_queue in "+path);
+        }
+    }
+    bool replace_any=p.replace_near>=0 or p.replace_after_move>=0;
+    for(int g=0;g<2;g++){
+        replace_any=replace_any or !p.replace_win[g].empty() or !p.replace_place[g].value.empty();
+    }
+    if(replace_any){
+        if(p.replace_near<0 or p.replace_after_move<0){
+            fail("re-placement needs replace_near and replace_after_move in "+path);
+        }
+        const char *groups[2]={"after_move","other"};
+        for(int g=0;g<2;g++){
+            double total=0;
+            for(auto &w:p.replace_win[g]){
+                if(w.prob<0 or (w.prob>0 and w.delay.value.empty())){
+                    fail(string("replace window ")+groups[g]+" needs replace_prob, and replace_delay if the probability is above 0, in "+path);
+                }
+                total+=w.prob;
+            }
+            if(total>1+1e-9 or (total>0 and p.replace_place[g].value.empty())){
+                fail(string("replace probabilities for ")+groups[g]+" add up to more than 1, or replace_place is missing, in "+path);
+            }
+            sort(p.replace_win[g].begin(),p.replace_win[g].end(),[](const ReplaceWindow &a,const ReplaceWindow &b){
+                return a.wlo<b.wlo;
+            });
+        }
     }
     sort(p.move_cancel.begin(),p.move_cancel.end(),[](const MoveCancel &a,const MoveCancel &b){
         return make_tuple(a.toward,a.lo,a.wlo)<make_tuple(b.toward,b.lo,b.wlo);
@@ -566,6 +664,7 @@ int main(int argc,char**argv){
     };
     priority_queue<tuple<double,int,long long>,vector<tuple<double,int,long long>>,greater<tuple<double,int,long long>>>extra;
     long long last_mid=-1;
+    double last_move_t=-INFINITY;
     long long moves=0;
     long long examined=0;
     long long extra_scheduled=0;
@@ -579,6 +678,7 @@ int main(int argc,char**argv){
         long long m=bid+ask;
         if(last_mid!=-1 and m!=last_mid){
             moves++;
+            last_move_t=now;
             bool up=m>last_mid;
             for(int i=0;i<(int)live.size() and !p.move_cancel.empty();i++){
                 int id=live[i];
@@ -606,6 +706,32 @@ int main(int argc,char**argv){
     long long parents=0;
     long long pieces_sent=0;
     long long pieces_skipped=0;
+    bool replacing=p.replace_near>=0;
+    priority_queue<tuple<double,long long,int,int,int>,vector<tuple<double,long long,int,int,int>>,greater<tuple<double,long long,int,int,int>>>replaces;
+    long long replace_seq=0;
+    long long replace_scheduled=0;
+    long long replace_placed=0;
+    auto schedule_replace=[&](double now,int id,long long b0,long long a0){
+        bool buy=order_buy[id];
+        long long best=buy?b0:a0;
+        if(best==OrderBook::none){
+            return;
+        }
+        long long d=buy?best-order_price[id]:order_price[id]-best;
+        if(d<0 or d>p.replace_near){
+            return;
+        }
+        int g=now-last_move_t<=p.replace_after_move?0:1;
+        double u=uniform01();
+        for(auto &w:p.replace_win[g]){
+            if(u<w.prob){
+                replaces.push({now+draw(w.delay),replace_seq++,buy,remaining[id],g});
+                replace_scheduled++;
+                return;
+            }
+            u-=w.prob;
+        }
+    };
     int next_id=1;
     long long cancel_commands=0;
     long long limit_orders=0;
@@ -907,7 +1033,11 @@ int main(int argc,char**argv){
         if(!pieces.empty()){
             next_piece=get<0>(pieces.top());
         }
-        double t=min(min(min(next_new,next_aggressive),min(next_cancel,next_extra)),next_piece);
+        double next_replace=INFINITY;
+        if(!replaces.empty()){
+            next_replace=get<0>(replaces.top());
+        }
+        double t=min(min(min(next_new,next_aggressive),min(next_cancel,next_extra)),min(next_piece,next_replace));
         if(!pending.empty() and pending.front().at<=t and pending.front().at<end_time){
             MMTrigger e=pending.front();
             pending.pop_front();
@@ -945,6 +1075,9 @@ int main(int argc,char**argv){
                 if(record){
                     message(stamp,3,id,remaining[id],order_price[id],order_buy[id]);
                 }
+                if(replacing){
+                    schedule_replace(t,id,b0,a0);
+                }
                 remaining[id]=0;
                 resting--;
                 live_remove(id);
@@ -955,8 +1088,10 @@ int main(int argc,char**argv){
             }
             continue;
         }
-        bool market=t!=next_new;
+        bool replace=t!=next_new and t!=next_aggressive and t!=next_piece;
+        bool market=t!=next_new and !replace;
         bool piece=market and t!=next_aggressive;
+        int replace_size=0;
         if(next_id>capacity){
             fail("order #"+to_string(next_id)+" would exceed the order book capacity of "+to_string(capacity)+" orders (expected "+to_string((long long)expected)+"); raise the safety factor");
         }
@@ -968,7 +1103,14 @@ int main(int argc,char**argv){
         long long spread_now=current_spread();
         const Hist *place_hist=nullptr;
         bool buy=false;
-        if(piece){
+        if(replace){
+            buy=get<2>(replaces.top());
+            replace_size=get<3>(replaces.top());
+            place_hist=&p.replace_place[get<4>(replaces.top())];
+            replaces.pop();
+            replace_placed++;
+        }
+        else if(piece){
             buy=get<2>(pieces.top());
             int left=get<3>(pieces.top());
             pieces.pop();
@@ -1006,7 +1148,12 @@ int main(int argc,char**argv){
         double life=0;
         if(market and bursts){
             pieces_sent++;
-            o.quantity=(int)llround(draw(piece?p.burst_size_later:p.burst_size_first));
+            const Hist *size_hist=&p.burst_size_later;
+            if(!piece){
+                const RateBucket *qb=lookup(p.burst_by_queue,opposite_queue(buy));
+                size_hist=(qb!=nullptr and !qb->hist.value.empty())?&qb->hist:&p.burst_size_first;
+            }
+            o.quantity=(int)llround(draw(*size_hist));
         }
         else if(market){
             const RateBucket *qb=lookup(p.aggressive_by_queue,opposite_queue(buy));
@@ -1049,7 +1196,7 @@ int main(int argc,char**argv){
                 }
             }
             limit_orders++;
-            o.quantity=(int)llround(draw(p.new_size));
+            o.quantity=replace?replace_size:(int)llround(draw(p.new_size));
             life=draw(life_hist(p,spread_now,d));
         }
         next_id++;
@@ -1110,6 +1257,9 @@ int main(int argc,char**argv){
     cerr<<"sim: "<<moved_to_best<<" of "<<limit_orders<<" limit orders would have crossed and were placed at their own best ("<<fixed<<setprecision(3)<<(limit_orders?100.0*moved_to_best/limit_orders:0.0)<<"%)\n";
     if(bursts){
         cerr<<"sim: "<<parents<<" parent orders, "<<pieces_sent<<" pieces sent, "<<pieces_skipped<<" skipped because the opposite side was empty, "<<pieces.size()<<" still due at the end\n";
+    }
+    if(replacing){
+        cerr<<"sim: "<<replace_scheduled<<" re-placements scheduled after cancels near the best, "<<replace_placed<<" placed, "<<replaces.size()<<" still due at the end\n";
     }
     cerr<<"sim: "<<moves<<" mid-price moves, "<<examined<<" resting orders examined ("<<setprecision(1)<<(moves?(double)examined/moves:0.0)<<" per move), "<<extra_scheduled<<" extra cancels scheduled, "<<extra_cancels<<" carried out\n";
     if(!mm.on){

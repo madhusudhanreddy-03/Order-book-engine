@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
 """validate.py <TICKER> <seeds> [label] [--params FILE]: compare the simulator with the real data.
 
-Runs build/sim with data/calib/<TICKER>.params (or FILE) for seeds 1..N over 3600
+Runs build/sim with FILE (default data/calib/<TICKER>.params, which calibrate.py
+always writes for the latest simulator version) for seeds 1..N over 3600
 simulated seconds, measures every <prefix>_message.csv and the real LOBSTER
 file in data/lobster/ with the same calibrate.py code, and prints each target statistic
 for the real data next to the simulated mean +- standard error across seeds.
-Outputs go in data/sim/ (git-ignored). With a label, the table is also
-written to data/sim/validation_<TICKER>_<label>.txt.
+Earlier versions are selected by their file name: data/calib/MSFT_v4.params,
+MSFT_v5.params, MSFT_v6.params, MSFT_v7.params.
+Outputs go in data/sim/ (git-ignored). The table is also written to
+data/sim/validation_<TICKER>_<label>.txt, or without a label to
+data/sim/validation_<params file name>.txt.
+
+Example: python validate.py MSFT 20 --params data/calib/MSFT_v7.params
 """
 import math
 import os
@@ -68,6 +74,7 @@ TARGETS = [
     ("Gaps opened by execution: price keeps move", pick("gaps", "execution", "share_kept"), "pct"),
     ("Gaps opened by cancel: price keeps move", pick("gaps", "cancel", "share_kept"), "pct"),
     ("Mid std ratio 10 s / 1 s", lambda r: mid_ratio(r), "num"),
+    ("Price moves per hour (1-tick spread)", lambda r: r["moves"]["count"] * 3600 / (r["window_seconds"] - calibrate.WARMUP), "num"),
     ("Price moves that reverse the previous move", pick("moves", "share_reversed"), "pct"),
     ("After a move: qty at new best, advancing side", pick("moves", "adv_qty_median"), "num"),
     ("After a move: qty at opposite best", pick("moves", "opp_qty_median"), "num"),
@@ -195,10 +202,9 @@ def main():
     text = "\n".join(lines) + "\n"
     print()
     print(text, end="")
-    if label:
-        out = OUT / f"validation_{ticker}_{label}.txt"
-        out.write_text(text)
-        print(f"\nwrote {out.relative_to(ROOT)}")
+    out = OUT / (f"validation_{ticker}_{label}.txt" if label else f"validation_{params.stem}.txt")
+    out.write_text(text)
+    print(f"\nwrote {out.relative_to(ROOT)}")
 
 
 if __name__ == "__main__":

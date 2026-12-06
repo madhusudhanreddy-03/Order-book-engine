@@ -3,9 +3,9 @@
 and check the market maker's accounting.
 
 Python 3 standard library only. Build first with CMake (see README.md).
-Runs build/sim, seed 1, for 600 simulated seconds, six times: with
-tests/sim_MSFT.params (v5), tests/sim_MSFT_v4.params (v4) and
-tests/sim_MSFT_v6.params (v6), each without and with the market maker
+Runs build/sim, seed 1, for 600 simulated seconds, eight times: with
+tests/sim_MSFT_v4.params, tests/sim_MSFT_v5.params, tests/sim_MSFT_v6.params
+and tests/sim_MSFT_v7.params, each without and with the market maker
 (different market maker settings in the runs). For
 every run it feeds <prefix>_orders.txt to build/ob and build/brute and
 compares their TRADE lines, in order, with <prefix>_trades.txt (the trades the
@@ -26,10 +26,10 @@ market maker runs, that:
 Exits with 1 on any difference, or if a program exits non-zero or crashes
 (for example a sanitizer error).
 
-tests/sim_MSFT.params is a tracked copy of data/calib/MSFT.params,
-tests/sim_MSFT_v4.params of data/calib/MSFT_v4.params (MSFT.params without
-the move_cancel lines) and tests/sim_MSFT_v6.params of
-data/calib/MSFT_v6.params (MSFT.params plus the burst lines), because data/ is git-ignored and the LOBSTER files
+tests/sim_MSFT_vN.params is a tracked copy of data/calib/MSFT_vN.params
+(v4: v5 without the move_cancel lines; v6: v5 plus the burst lines; v7: v6
+plus first-piece sizes by queue and the re-placement lines; data/calib/MSFT.params
+is always the latest version), because data/ is git-ignored and the LOBSTER files
 are not in the repository. Outputs go in data/sim/ (git-ignored).
 """
 import csv
@@ -51,12 +51,14 @@ BUILD_HINT = 'Build first: cmake -S . -B build -G "MinGW Makefiles" then cmake -
 MM_EAGER = ["mm=1", "offset=0", "size=100", "skew=0.5", "limit=1000", "policy=eager"]
 MM_PATIENT = ["mm=1", "offset=0", "size=100", "skew=0.2", "limit=300", "policy=patient", "tol=1", "latency=50"]
 RUNS = [
-    ("v5", "sim_MSFT.params", []),
     ("v4", "sim_MSFT_v4.params", []),
+    ("v5", "sim_MSFT_v5.params", []),
     ("v6", "sim_MSFT_v6.params", []),
-    ("v5_mm_eager", "sim_MSFT.params", MM_EAGER),
+    ("v7", "sim_MSFT_v7.params", []),
     ("v4_mm_patient", "sim_MSFT_v4.params", MM_PATIENT),
+    ("v5_mm_eager", "sim_MSFT_v5.params", MM_EAGER),
     ("v6_mm_eager", "sim_MSFT_v6.params", MM_EAGER),
+    ("v7_mm_patient", "sim_MSFT_v7.params", MM_PATIENT),
 ]
 MM_OFF = ["mm=0", "offset=2", "size=50", "skew=1", "limit=10", "policy=patient", "tol=3", "latency=7"]
 OUTPUTS = ["_orders.txt", "_trades.txt", "_message.csv"]

@@ -321,7 +321,7 @@ python check_10level.py     # every *_message_50.csv: exact as given, cut to 10 
 
 `calibrate.py` writes the parameters to `data\calib\<TICKER>.params`, a plain text file that the C++ code reads with `>>`: one `name value` per line, and histograms as `name count v1 w1 v2 w2 ...`. The simulation starts from an empty book, runs 300 simulated seconds of warm-up that are not recorded, then records the requested time. It writes three files: every command in the engine's input format (`_orders.txt`, from the first warm-up command, so the order ids match `ob`), the trades in the format `ob` prints (`_trades.txt`), and the recorded period as a LOBSTER message file (`_message.csv`), so the simulated hour is measured with exactly the same code as the real one. The random generator is `std::mt19937_64` and the same seed gives byte-identical files. The book is sized from the expected number of orders with a safety factor of 2.5; a run that would exceed it stops with a message instead of overrunning the book. A simulated hour plus the warm-up takes about 0.5-0.9 s (see `benchmarks.md`).
 
-**Correctness check.** `sim_check.py` runs the simulator (seed 1, 600 s, with the tracked parameter file `tests\sim_MSFT.params`, because `data\` is not in the repo), feeds its `_orders.txt` to `build\ob.exe` and `build\brute.exe`, and compares their TRADE lines, in order, with the trades the simulator received from the `OrderBook` class. Any difference, or a program that crashes or exits non-zero, fails the check. It runs in both CI jobs, including the one with AddressSanitizer and UndefinedBehaviorSanitizer. The latest run had 34,982 commands and 1,351 trades, identical in all three. So the simulator's trades are the engine's own trades, reproduced exactly by the independent brute-force engine; this checks one seeded run on every push, not every possible input.
+**Correctness check.** `sim_check.py` runs the simulator (seed 1, 600 s, with each of the tracked parameter files `tests\sim_MSFT_v4.params` to `tests\sim_MSFT_v7.params`, without and with the market maker, because `data\` is not in the repo), feeds its `_orders.txt` to `build\ob.exe` and `build\brute.exe`, and compares their TRADE lines, in order, with the trades the simulator received from the `OrderBook` class. Any difference, or a program that crashes or exits non-zero, fails the check. It runs in both CI jobs, including the one with AddressSanitizer and UndefinedBehaviorSanitizer. The latest run had 34,982 commands and 1,351 trades, identical in all three. So the simulator's trades are the engine's own trades, reproduced exactly by the independent brute-force engine; this checks one seeded run on every push, not every possible input.
 
 **Five versions.** Each version added one thing that the previous validation showed was missing, and every new parameter was measured from the real hour:
 
@@ -360,12 +360,13 @@ Run it:
 
 ```powershell
 cmake --build build
-python calibrate.py              # reads data\lobster\*_message_50.csv; writes data\calib\<TICKER>.json (statistics) and <TICKER>.params (simulator input)
+python calibrate.py              # reads data\lobster\*_message_50.csv; writes data\calib\<TICKER>.json (statistics) and <TICKER>.params (simulator input, always the latest version)
+# earlier versions are kept by name: data\calib\MSFT_v4.params, MSFT_v5.params, MSFT_v6.params, MSFT_v7.params (tracked copies in tests\)
 mkdir data\sim                   # once; the simulator does not create folders
-.\build\sim.exe data\calib\MSFT.params 1 3600 data\sim\run   # <params file> <seed> <seconds> <out prefix>: writes run_orders.txt, run_trades.txt, run_message.csv
-python validate.py MSFT 20 v5    # 20 seeds against the real hour; with a label, also writes data\sim\validation_MSFT_v5.txt
-python validate.py MSFT 20 v4 --params data\calib\MSFT_v4.params   # the same with another parameter file
-python adverse.py MSFT --sim v5=data\calib\MSFT.params --sim v4=data\calib\MSFT_v4.params   # mid move against resting orders after trades, its causes, and clustering of aggressive orders; writes data\sim\adverse_MSFT.txt
+.\build\sim.exe data\calib\MSFT_v7.params 1 3600 data\sim\run   # <params file> <seed> <seconds> <out prefix>: writes run_orders.txt, run_trades.txt, run_message.csv
+python validate.py MSFT 20 --params data\calib\MSFT_v7.params   # 20 seeds against the real hour; writes data\sim\validation_MSFT_v7.txt
+python validate.py MSFT 20 --params data\calib\MSFT_v5.params   # the same for another version
+python adverse.py MSFT --sim v5=data\calib\MSFT_v5.params --sim v6=data\calib\MSFT_v6.params --sim v7=data\calib\MSFT_v7.params   # mid move against resting orders after trades, its causes, and clustering of aggressive orders; writes data\sim\adverse_MSFT.txt
 python adverse.py AAPL           # real hour only
 python sim_check.py              # ob and brute must reproduce the simulator's trades exactly; exits with 1 otherwise
 ```

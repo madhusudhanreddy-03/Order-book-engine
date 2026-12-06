@@ -4,6 +4,7 @@ import csv
 import json
 import math
 from array import array
+import random
 import re
 import statistics
 import sys
@@ -37,6 +38,11 @@ CLUSTER_GAPS = [("same timestamp", 0.0, 0.0), ("0-1 ms", 0.0, 0.001), ("1-10 ms"
 BURST_GAP = 0.1
 BURST_BUCKETS = [(1, 1), (2, 2), (3, 3), (4, 5), (6, 10), (11, None)]
 BURST_SENSITIVITY = [0.05, 0.1, 0.2]
+REPLACE_NEAR = 2
+REPLACE_AFTER_MOVE = 1.0
+REPLACE_WINDOWS = [(0.0, 0.001), (0.001, 0.01), (0.01, 0.1), (0.1, 1.0)]
+REPLACE_GROUPS = ["after_move", "other"]
+REPLACE_BASELINE = 5
 PLACE_BUCKETS = [("improve", -1000000, -1), ("join", 0, 0), ("behind 1-2", 1, 2), ("behind 3-5", 3, 5), ("behind 6-20", 6, 20), ("behind 21+", 21, 1000000)]
 
 
@@ -585,8 +591,10 @@ def measure(path, ticker, date, origin, end):
     snaps = []
     grid_t = origin + WARMUP
 
+    news = []
+    replace_cancels = []
     with open(path, newline="") as f:
-        for row in csv.reader(f):
+        for seq, row in enumerate(csv.reader(f)):
             if not row:
                 continue
             t = float(row[0])
@@ -633,9 +641,16 @@ def measure(path, ticker, date, origin, end):
                 same = st[0] if direction == 1 else st[1]
                 dist = None if same is None else ((same - ticks) if direction == 1 else (ticks - same))
                 orders[oid] = [size, ticks, direction, t, False, dist, flow.spread_state(st)]
+                news.append((t, seq, direction, size, dist))
                 book.add(direction, ticks, size)
             else:
                 o = orders[oid]
+                if etype == 3 and t >= origin + WARMUP:
+                    same = st[0] if o[2] == 1 else st[1]
+                    d = None if same is None else ((same - o[1]) if o[2] == 1 else (o[1] - same))
+                    if d is not None and 0 <= d <= REPLACE_NEAR:
+                        moved = bool(flow.move_times) and t - flow.move_times[-1] <= REPLACE_AFTER_MOVE
+                        replace_cancels.append((t, seq, o[2], o[0], 0 if moved else 1))
                 if etype == 4:
                     for w in windows.values():
                         w.trade(t, book.levels[o[2]][o[1]])
@@ -705,7 +720,8 @@ def measure(path, ticker, date, origin, end):
 
     a, b = pick(every), pick(after)
     burst = {g: bursts(aggs, aggressor, flow.agg_bucket, flow.queue_time, origin + WARMUP, end, g) for g in BURST_SENSITIVITY}
-    raw = {"bursts": burst[BURST_GAP][1], "new_sizes": new_sizes, "aggressor": aggressor, "lives": lives, "lives_by_place": lives_by_place, "flow": flow.summary(aggressor),
+    repl = replacement(replace_cancels, news, origin + WARMUP, end)
+    raw = {"bursts": burst[BURST_GAP][1], "replacement": repl[1], "new_sizes": new_sizes, "aggressor": aggressor, "lives": lives, "lives_by_place": lives_by_place, "flow": flow.summary(aggressor),
            "follow": follow_rates(snaps, flow.move_times, ends)}
     return raw, {
         "ticker": ticker,
@@ -749,6 +765,7 @@ def measure(path, ticker, date, origin, end):
         "adverse_move": adverse_moves(execs, aggressor, aggs, mid_t, mid_v, changes, origin + WARMUP, end),
         "aggressor_clustering": clustering(aggs, origin + WARMUP, end),
         "bursts": {f"{g:g}": burst[g][0] for g in BURST_SENSITIVITY},
+        "replacement": repl[0],
     }
 
 
@@ -794,6 +811,7 @@ def bursts(aggs, sizes, buckets, queue_time, start, end, gap):
     gaps = [aggs[k + 1][0] - aggs[k][0] for r in runs for k in r[:-1]]
     first = [sizes[r[0]] for r in runs]
     later = [sizes[k] for r in runs for k in r[1:]]
+    first_by_queue = [[sizes[r[0]] for r in runs if buckets[r[0]] == i] for i in range(len(QUEUE_BUCKETS))]
     mean_len = sum(lengths) / len(lengths) if lengths else None
     implied = sum(q["rate"] * q["seconds"] for q in queue if q["rate"] is not None) / window * mean_len if lengths else None
 
@@ -816,10 +834,80 @@ def bursts(aggs, sizes, buckets, queue_time, start, end, gap):
         "size_first": sz(first),
         "size_later": sz(later),
         "size_ks": round(ks_distance(first, later), 4) if first and later else None,
+        "size_first_by_queue": [sz(v) for v in first_by_queue],
         "implied_aggressive_rate": implied,
         "measured_aggressive_rate": sum(1 for t, _ in aggs if start <= t <= end) / window,
     }
-    return summary, {"rate": len(runs) / window, "queue": queue, "lengths": lengths, "gaps": gaps, "first": first, "later": later}
+    return summary, {"rate": len(runs) / window, "queue": queue, "lengths": lengths, "gaps": gaps, "first": first, "later": later,
+                     "first_by_queue": first_by_queue}
+
+
+def replacement(cancels, news, start, end):
+    """Inferred re-placement of cancelled orders (LOBSTER does not link a cancel to a later new order).
+
+    cancels: full cancels (type 3) of orders 0..REPLACE_NEAR ticks behind their side's best, as (time, message number,
+    side, size, group), group 0 if the mid moved (at a 1-tick spread) within REPLACE_AFTER_MOVE seconds before, else 1.
+    news: every new order as (time, message number, side, size, placement relative to its side's best, None if empty).
+    For each cancel, the first later new order on the same side with the same size, if it arrives within the last
+    REPLACE_WINDOWS bound, is put in the window its delay falls in. The baseline does the same after REPLACE_BASELINE
+    random moments (fixed seed) per cancel, keeping the cancel's side and size. Excess probability = cancel - baseline,
+    at least 0; the placement histogram of re-placed orders is the cancels' first matches minus the baseline's (per
+    random moment), at least 0.
+    """
+    by_key = {}
+    for t, seq, side, size, d in news:
+        k = by_key.setdefault((side, size), ([], [], []))
+        k[0].append(t)
+        k[1].append(seq)
+        k[2].append(d)
+    last = REPLACE_WINDOWS[-1][1]
+
+    def window(delay):
+        return next(i for i, (lo, hi) in enumerate(REPLACE_WINDOWS) if delay <= hi)
+
+    rng = random.Random(1)
+    groups = []
+    raw = []
+    for g in range(len(REPLACE_GROUPS)):
+        sel = [c for c in cancels if c[4] == g]
+        hit = Counter()
+        base = Counter()
+        delays = [[] for _ in REPLACE_WINDOWS]
+        place = Counter()
+        place_base = Counter()
+        for t, seq, side, size, _ in sel:
+            k = by_key.get((side, size))
+            if k is None:
+                continue
+            j = bisect.bisect_right(k[1], seq)
+            if j < len(k[0]) and k[0][j] - t <= last:
+                w = window(k[0][j] - t)
+                hit[w] += 1
+                delays[w].append(k[0][j] - t)
+                if k[2][j] is not None:
+                    place[k[2][j]] += 1
+            for _ in range(REPLACE_BASELINE):
+                u = rng.uniform(start, end - last)
+                j = bisect.bisect_right(k[0], u)
+                if j < len(k[0]) and k[0][j] - u <= last:
+                    base[window(k[0][j] - u)] += 1
+                    if k[2][j] is not None:
+                        place_base[k[2][j]] += 1
+        n = len(sel)
+        wins = []
+        for i, (lo, hi) in enumerate(REPLACE_WINDOWS):
+            pc_ = hit[i] / n if n else None
+            pb = base[i] / (REPLACE_BASELINE * n) if n else None
+            wins.append({"lo": lo, "hi": hi, "matches": hit[i], "p_cancel": pc_, "p_baseline": pb,
+                         "excess": max(0.0, pc_ - pb) if n else None,
+                         "se": math.sqrt(pc_ * (1 - pc_) / n + pb * (1 - pb) / (REPLACE_BASELINE * n)) if n else None})
+        excess_place = {d: max(0.0, place[d] - place_base[d] / REPLACE_BASELINE) for d in set(place) | set(place_base)}
+        excess_place = {d: v for d, v in excess_place.items() if v > 0}
+        tot = sum(excess_place.values())
+        groups.append({"name": REPLACE_GROUPS[g], "cancels": n, "windows": wins, "excess_total": sum(w["excess"] for w in wins) if n else None,
+                       "placement_share": {str(d): round(v / tot, 6) for d, v in sorted(excess_place.items())} if tot else {}})
+        raw.append({"windows": wins, "delays": delays, "placement": sorted(excess_place.items())})
+    return {"near_ticks": REPLACE_NEAR, "after_move_s": REPLACE_AFTER_MOVE, "baseline_moments": REPLACE_BASELINE, "groups": groups}, raw
 
 
 def life_pairs(lives):
@@ -906,6 +994,19 @@ def params_text(r, raw):
         lines.append(hist_line("burst_gap", life_pairs(b["gaps"])))
         lines.append(hist_line("burst_size_first", sorted(Counter(b["first"]).items())))
         lines.append(hist_line("burst_size_later", sorted(Counter(b["later"]).items())))
+        for q, v in zip(b["queue"], b["first_by_queue"]):
+            if v:
+                lines.append(hist_line(f"burst_size_first_queue {q['lo']} {q['hi']}", sorted(Counter(v).items())))
+    rp = raw["replacement"]
+    if any(w["excess"] for g in rp for w in g["windows"]) and all(g["placement"] for g in rp):
+        lines.append(f"replace_near {REPLACE_NEAR}")
+        lines.append(f"replace_after_move {REPLACE_AFTER_MOVE:g}")
+        for name, g in zip(REPLACE_GROUPS, rp):
+            for w, dl in zip(g["windows"], g["delays"]):
+                lines.append(f"replace_prob {name} {w['lo']:g} {w['hi']:g} {w['excess']:.6f}")
+                if dl:
+                    lines.append(hist_line(f"replace_delay {name} {w['lo']:g} {w['hi']:g}", life_pairs(dl)))
+            lines.append(hist_line(f"replace_place {name}", [(d, f"{v:.4f}") for d, v in g["placement"]]))
     return "\n".join(lines) + "\n"
 
 
@@ -1100,6 +1201,24 @@ def main():
                  ("aggressive orders/s measured", lambda b: f"{b['measured_aggressive_rate']:.4f}")]
         for name, f in rows:
             print(f"    {name:34s} " + " ".join(f"{f(b):>13s}" for b in bs))
+        b = r["bursts"][f"{BURST_GAP:g}"]
+        print(f"    first piece size by queue at the opposite best ({BURST_GAP * 1000:g} ms; written to the .params files): "
+              + "; ".join(f"{q['lo']}" + ("+" if q["hi"] >= QUEUE_BUCKETS[-1][1] else f"-{q['hi']}") + f" n={z['count']} mean {fmt_num(z['mean'], 0)} median {z['median']}"
+                          for q, z in zip(b["queue"], b["size_first_by_queue"])))
+    print()
+    print(f"Re-placement of cancelled orders, inferred: a full cancel 0-{REPLACE_NEAR} ticks behind the best, then the first new order on the same side"
+          f" with the same size (baseline: the same after {REPLACE_BASELINE} random moments per cancel; written to the .params files):")
+    for r in res:
+        rp = r["replacement"]
+        print(f"  {r['ticker']}:")
+        for g in rp["groups"]:
+            label = f"within {REPLACE_AFTER_MOVE:g} s after a price move" if g["name"] == "after_move" else "other cancels"
+            print(f"    {label}: {g['cancels']} cancels, excess probability {pc(g['excess_total'])} in total")
+            for w in g["windows"]:
+                print(f"      {secs(w['lo']) if w['lo'] else '0':>8s} - {secs(w['hi']):>8s}: cancels {pc(w['p_cancel']):>6s}  baseline {pc(w['p_baseline']):>6s}"
+                      f"  excess {pc(w['excess']):>6s} (s.e. {pc(w['se'])})")
+            top = sorted(g["placement_share"].items(), key=lambda kv: -kv[1])[:6]
+            print("      placement of re-placed orders (ticks behind the best, negative = improves): " + ", ".join(f"{d}: {pc(v)}" for d, v in top))
 
 
 if __name__ == "__main__":
