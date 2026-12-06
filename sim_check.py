@@ -3,9 +3,10 @@
 and check the market maker's accounting.
 
 Python 3 standard library only. Build first with CMake (see README.md).
-Runs build/sim, seed 1, for 600 simulated seconds, four times: with
-tests/sim_MSFT.params (v5) and tests/sim_MSFT_v4.params (v4), each without and
-with the market maker (different market maker settings in the two runs). For
+Runs build/sim, seed 1, for 600 simulated seconds, six times: with
+tests/sim_MSFT.params (v5), tests/sim_MSFT_v4.params (v4) and
+tests/sim_MSFT_v6.params (v6), each without and with the market maker
+(different market maker settings in the runs). For
 every run it feeds <prefix>_orders.txt to build/ob and build/brute and
 compares their TRADE lines, in order, with <prefix>_trades.txt (the trades the
 simulator got from the OrderBook class). Messages only the engines print
@@ -25,9 +26,10 @@ market maker runs, that:
 Exits with 1 on any difference, or if a program exits non-zero or crashes
 (for example a sanitizer error).
 
-tests/sim_MSFT.params is a tracked copy of data/calib/MSFT.params and
+tests/sim_MSFT.params is a tracked copy of data/calib/MSFT.params,
 tests/sim_MSFT_v4.params of data/calib/MSFT_v4.params (MSFT.params without
-the move_cancel lines), because data/ is git-ignored and the LOBSTER files
+the move_cancel lines) and tests/sim_MSFT_v6.params of
+data/calib/MSFT_v6.params (MSFT.params plus the burst lines), because data/ is git-ignored and the LOBSTER files
 are not in the repository. Outputs go in data/sim/ (git-ignored).
 """
 import csv
@@ -51,8 +53,10 @@ MM_PATIENT = ["mm=1", "offset=0", "size=100", "skew=0.2", "limit=300", "policy=p
 RUNS = [
     ("v5", "sim_MSFT.params", []),
     ("v4", "sim_MSFT_v4.params", []),
+    ("v6", "sim_MSFT_v6.params", []),
     ("v5_mm_eager", "sim_MSFT.params", MM_EAGER),
     ("v4_mm_patient", "sim_MSFT_v4.params", MM_PATIENT),
+    ("v6_mm_eager", "sim_MSFT_v6.params", MM_EAGER),
 ]
 MM_OFF = ["mm=0", "offset=2", "size=50", "skew=1", "limit=10", "policy=patient", "tol=3", "latency=7"]
 OUTPUTS = ["_orders.txt", "_trades.txt", "_message.csv"]

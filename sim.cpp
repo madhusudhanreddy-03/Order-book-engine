@@ -53,6 +53,12 @@ struct Params{
     Hist placement_wide_emptied;
     Hist placement_wide_other;
     vector<MoveCancel>move_cancel;
+    double burst_rate=-1;
+    vector<RateBucket>burst_by_queue;
+    Hist burst_length;
+    Hist burst_gap;
+    Hist burst_size_first;
+    Hist burst_size_later;
 };
 struct MMConfig{
     bool on=false;
@@ -378,6 +384,24 @@ Params read_params(const string &path){
         else if(name=="aggressive_size_queue"){
             ok=read_bucket_hist(in,p.aggressive_by_queue,1);
         }
+        else if(name=="burst_rate"){
+            ok=read_rate(in,p.burst_rate);
+        }
+        else if(name=="burst_rate_queue"){
+            ok=read_bucket_rate(in,p.burst_by_queue);
+        }
+        else if(name=="burst_length"){
+            ok=read_hist(in,p.burst_length,1);
+        }
+        else if(name=="burst_gap"){
+            ok=read_hist(in,p.burst_gap,0);
+        }
+        else if(name=="burst_size_first"){
+            ok=read_hist(in,p.burst_size_first,1);
+        }
+        else if(name=="burst_size_later"){
+            ok=read_hist(in,p.burst_size_later,1);
+        }
         else{
             fail("unknown parameter '"+name+"' in "+path);
         }
@@ -391,6 +415,10 @@ Params read_params(const string &path){
     int wide_parts=(p.wide_emptied_share>=0)+(!p.placement_wide_emptied.value.empty())+(!p.placement_wide_other.value.empty());
     if(wide_parts!=0 and wide_parts!=3){
         fail("need all or none of wide_emptied_share, placement_wide_emptied, placement_wide_other in "+path);
+    }
+    int burst_parts=(p.burst_rate>=0)+(!p.burst_length.value.empty())+(!p.burst_gap.value.empty())+(!p.burst_size_first.value.empty())+(!p.burst_size_later.value.empty());
+    if((burst_parts!=0 and burst_parts!=5) or (burst_parts==0 and !p.burst_by_queue.empty())){
+        fail("need all or none of burst_rate, burst_length, burst_gap, burst_size_first, burst_size_later (burst_rate_queue only with them) in "+path);
     }
     sort(p.move_cancel.begin(),p.move_cancel.end(),[](const MoveCancel &a,const MoveCancel &b){
         return make_tuple(a.toward,a.lo,a.wlo)<make_tuple(b.toward,b.lo,b.wlo);
@@ -475,10 +503,11 @@ int main(int argc,char**argv){
         long long bid=ob.best_bid();
         return bid==OrderBook::none?0LL:ob.quantity_at(Side::Buy,bid);
     };
+    bool bursts=p.burst_rate>=0;
     auto queue_rate=[&](long long q){
-        const RateBucket *b=lookup(p.aggressive_by_queue,q);
+        const RateBucket *b=lookup(bursts?p.burst_by_queue:p.aggressive_by_queue,q);
         if(b==nullptr){
-            return p.aggressive_rate/2;
+            return (bursts?p.burst_rate:p.aggressive_rate)/2;
         }
         return b->rate;
     };
@@ -572,6 +601,11 @@ int main(int argc,char**argv){
         }
         last_mid=m;
     };
+    priority_queue<tuple<double,long long,int,int>,vector<tuple<double,long long,int,int>>,greater<tuple<double,long long,int,int>>>pieces;
+    long long piece_seq=0;
+    long long parents=0;
+    long long pieces_sent=0;
+    long long pieces_skipped=0;
     int next_id=1;
     long long cancel_commands=0;
     long long limit_orders=0;
@@ -869,7 +903,11 @@ int main(int argc,char**argv){
         if(!extra.empty()){
             next_extra=get<0>(extra.top());
         }
-        double t=min(min(next_new,next_aggressive),min(next_cancel,next_extra));
+        double next_piece=INFINITY;
+        if(!pieces.empty()){
+            next_piece=get<0>(pieces.top());
+        }
+        double t=min(min(min(next_new,next_aggressive),min(next_cancel,next_extra)),next_piece);
         if(!pending.empty() and pending.front().at<=t and pending.front().at<end_time){
             MMTrigger e=pending.front();
             pending.pop_front();
@@ -918,6 +956,7 @@ int main(int argc,char**argv){
             continue;
         }
         bool market=t!=next_new;
+        bool piece=market and t!=next_aggressive;
         if(next_id>capacity){
             fail("order #"+to_string(next_id)+" would exceed the order book capacity of "+to_string(capacity)+" orders (expected "+to_string((long long)expected)+"); raise the safety factor");
         }
@@ -929,8 +968,23 @@ int main(int argc,char**argv){
         long long spread_now=current_spread();
         const Hist *place_hist=nullptr;
         bool buy=false;
-        if(market){
+        if(piece){
+            buy=get<2>(pieces.top());
+            int left=get<3>(pieces.top());
+            pieces.pop();
+            if(left>1){
+                pieces.push({t+draw(p.burst_gap),piece_seq++,buy,left-1});
+            }
+        }
+        else if(market){
             buy=uniform01()*(rate_buy+rate_sell)<rate_buy;
+            if(bursts){
+                parents++;
+                int n=(int)llround(draw(p.burst_length));
+                if(n>1){
+                    pieces.push({t+draw(p.burst_gap),piece_seq++,buy,n-1});
+                }
+            }
         }
         else if(wide_model and spread_now>=2 and emptied!=0){
             bool on_emptied=uniform01()<p.wide_emptied_share;
@@ -940,12 +994,21 @@ int main(int argc,char**argv){
         else{
             buy=uniform01()<0.5;
         }
+        if(bursts and market and (buy?ask:bid)==OrderBook::none){
+            pieces_skipped++;
+            redraw(t);
+            continue;
+        }
         Order o;
         o.id=next_id;
         o.side=buy?Side::Buy:Side::Sell;
         o.price=0;
         double life=0;
-        if(market){
+        if(market and bursts){
+            pieces_sent++;
+            o.quantity=(int)llround(draw(piece?p.burst_size_later:p.burst_size_first));
+        }
+        else if(market){
             const RateBucket *qb=lookup(p.aggressive_by_queue,opposite_queue(buy));
             const Hist &size_hist=(qb!=nullptr and !qb->hist.value.empty())?qb->hist:p.aggressive_size;
             o.quantity=(int)llround(draw(size_hist));
@@ -1045,6 +1108,9 @@ int main(int argc,char**argv){
     }
     cerr<<"sim: "<<next_id-1<<" orders, "<<cancel_commands<<" cancels, "<<ob.trades().size()<<" trades, "<<resting<<" resting at end, capacity "<<capacity<<" orders\n";
     cerr<<"sim: "<<moved_to_best<<" of "<<limit_orders<<" limit orders would have crossed and were placed at their own best ("<<fixed<<setprecision(3)<<(limit_orders?100.0*moved_to_best/limit_orders:0.0)<<"%)\n";
+    if(bursts){
+        cerr<<"sim: "<<parents<<" parent orders, "<<pieces_sent<<" pieces sent, "<<pieces_skipped<<" skipped because the opposite side was empty, "<<pieces.size()<<" still due at the end\n";
+    }
     cerr<<"sim: "<<moves<<" mid-price moves, "<<examined<<" resting orders examined ("<<setprecision(1)<<(moves?(double)examined/moves:0.0)<<" per move), "<<extra_scheduled<<" extra cancels scheduled, "<<extra_cancels<<" carried out\n";
     if(!mm.on){
         return 0;

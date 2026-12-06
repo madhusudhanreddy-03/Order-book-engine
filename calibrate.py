@@ -36,6 +36,7 @@ JUMP_PARTS = ["same-side trades", "opposite-side trades", "cancels, hit side", "
 CLUSTER_GAPS = [("same timestamp", 0.0, 0.0), ("0-1 ms", 0.0, 0.001), ("1-10 ms", 0.001, 0.01), ("10-100 ms", 0.01, 0.1), ("100 ms-1 s", 0.1, 1.0), ("> 1 s", 1.0, math.inf)]
 BURST_GAP = 0.1
 BURST_BUCKETS = [(1, 1), (2, 2), (3, 3), (4, 5), (6, 10), (11, None)]
+BURST_SENSITIVITY = [0.05, 0.1, 0.2]
 PLACE_BUCKETS = [("improve", -1000000, -1), ("join", 0, 0), ("behind 1-2", 1, 2), ("behind 3-5", 3, 5), ("behind 6-20", 6, 20), ("behind 21+", 21, 1000000)]
 
 
@@ -703,7 +704,8 @@ def measure(path, ticker, date, origin, end):
         }
 
     a, b = pick(every), pick(after)
-    raw = {"new_sizes": new_sizes, "aggressor": aggressor, "lives": lives, "lives_by_place": lives_by_place, "flow": flow.summary(aggressor),
+    burst = {g: bursts(aggs, aggressor, flow.agg_bucket, flow.queue_time, origin + WARMUP, end, g) for g in BURST_SENSITIVITY}
+    raw = {"bursts": burst[BURST_GAP][1], "new_sizes": new_sizes, "aggressor": aggressor, "lives": lives, "lives_by_place": lives_by_place, "flow": flow.summary(aggressor),
            "follow": follow_rates(snaps, flow.move_times, ends)}
     return raw, {
         "ticker": ticker,
@@ -746,11 +748,78 @@ def measure(path, ticker, date, origin, end):
         "warmup_effect": {k: {"all_events": a[k], "after_warmup": b[k]} for k in a},
         "adverse_move": adverse_moves(execs, aggressor, aggs, mid_t, mid_v, changes, origin + WARMUP, end),
         "aggressor_clustering": clustering(aggs, origin + WARMUP, end),
+        "bursts": {f"{g:g}": burst[g][0] for g in BURST_SENSITIVITY},
     }
 
 
 def hist_line(name, pairs):
     return f"{name} {len(pairs)} " + " ".join(f"{v} {w}" for v, w in pairs)
+
+
+def ks_distance(a, b):
+    """Largest gap between the empirical distribution functions of a and b."""
+    a, b = sorted(a), sorted(b)
+    i = j = 0
+    d = 0.0
+    while i < len(a) and j < len(b):
+        x = min(a[i], b[j])
+        while i < len(a) and a[i] == x:
+            i += 1
+        while j < len(b) and b[j] == x:
+            j += 1
+        d = max(d, abs(i / len(a) - j / len(b)))
+    return d
+
+
+def bursts(aggs, sizes, buckets, queue_time, start, end, gap):
+    """Aggressive orders grouped into bursts (parent orders): runs of same-side aggressors, each less than gap seconds
+    after the previous one (the grouping clustering() uses). Only bursts whose first piece comes after start count. A
+    burst's queue bucket is the quantity at the opposite best when its first piece arrives, and burst starts per second
+    are per second of side-time in that bucket, as for aggressive_rate_queue. Returns the summary and the raw lists.
+    """
+    runs = []
+    for k, (t, d) in enumerate(aggs):
+        if k and d == aggs[k - 1][1] and t - aggs[k - 1][0] < gap:
+            runs[-1].append(k)
+        else:
+            runs.append([k])
+    runs = [r for r in runs if buckets[r[0]] is not None]
+    window = end - start
+    queue = []
+    for i, (lo, hi) in enumerate(QUEUE_BUCKETS):
+        n = sum(1 for r in runs if buckets[r[0]] == i)
+        tm = queue_time[i]
+        queue.append({"lo": lo, "hi": hi, "seconds": tm, "starts": n, "rate": n / tm if tm else None})
+    lengths = [len(r) for r in runs]
+    gaps = [aggs[k + 1][0] - aggs[k][0] for r in runs for k in r[:-1]]
+    first = [sizes[r[0]] for r in runs]
+    later = [sizes[k] for r in runs for k in r[1:]]
+    mean_len = sum(lengths) / len(lengths) if lengths else None
+    implied = sum(q["rate"] * q["seconds"] for q in queue if q["rate"] is not None) / window * mean_len if lengths else None
+
+    def sz(v):
+        v = sorted(v)
+        return {"count": len(v), "mean": round(sum(v) / len(v), 2) if v else None, "median": rank(v, 0.5), "p90": rank(v, 0.9),
+                "share_100": share(sum(1 for x in v if x == 100), len(v))}
+
+    g = sorted(gaps)
+    summary = {
+        "gap_s": gap,
+        "bursts": len(runs),
+        "rate": len(runs) / window,
+        "queue": queue,
+        "length": {"mean": round(mean_len, 4) if lengths else None, "median": rank(sorted(lengths), 0.5), "p90": rank(sorted(lengths), 0.9),
+                   "max": max(lengths) if lengths else None,
+                   "buckets": [{"lo": lo, "hi": hi, "share_bursts": share(sum(1 for x in lengths if x >= lo and (hi is None or x <= hi)), len(lengths))}
+                               for lo, hi in BURST_BUCKETS]},
+        "gaps": {"count": len(g), "median_s": rank(g, 0.5), "p90_s": rank(g, 0.9), "mean_s": sum(g) / len(g) if g else None},
+        "size_first": sz(first),
+        "size_later": sz(later),
+        "size_ks": round(ks_distance(first, later), 4) if first and later else None,
+        "implied_aggressive_rate": implied,
+        "measured_aggressive_rate": sum(1 for t, _ in aggs if start <= t <= end) / window,
+    }
+    return summary, {"rate": len(runs) / window, "queue": queue, "lengths": lengths, "gaps": gaps, "first": first, "later": later}
 
 
 def life_pairs(lives):
@@ -827,6 +896,16 @@ def params_text(r, raw):
         if q["rate"] is not None and q["sizes"]:
             lines.append(f"aggressive_rate_queue {q['lo']} {q['hi']} {q['rate']:.6f}")
             lines.append(hist_line(f"aggressive_size_queue {q['lo']} {q['hi']}", sorted(Counter(q["sizes"]).items())))
+    b = raw["bursts"]
+    if b["lengths"] and b["later"]:
+        lines.append(f"burst_rate {b['rate']:.6f}")
+        for q in b["queue"]:
+            if q["rate"] is not None:
+                lines.append(f"burst_rate_queue {q['lo']} {q['hi']} {q['rate']:.6f}")
+        lines.append(hist_line("burst_length", sorted(Counter(b["lengths"]).items())))
+        lines.append(hist_line("burst_gap", life_pairs(b["gaps"])))
+        lines.append(hist_line("burst_size_first", sorted(Counter(b["first"]).items())))
+        lines.append(hist_line("burst_size_later", sorted(Counter(b["later"]).items())))
     return "\n".join(lines) + "\n"
 
 
@@ -1000,6 +1079,27 @@ def main():
               + "; ".join(f"{g['name']} {pc(g['p_same'])} of {g['pairs']}" for g in c["by_gap"]))
         print(f"    bursts (same side, each < {BURST_GAP * 1000:g} ms after the previous): {c['bursts']['count']}, mean length {fmt_num(c['bursts']['mean_len'])},"
               f" longest {c['bursts']['max_len']}")
+    print()
+    print(f"Bursts as parent orders, by the gap that ends a burst ({BURST_GAP * 1000:g} ms is written to the .params files):")
+    for r in res:
+        bs = [r["bursts"][f"{g:g}"] for g in BURST_SENSITIVITY]
+        print(f"  {r['ticker']}:")
+        print(f"    {'gap':>34s} " + " ".join(f"{g * 1000:>10g} ms" for g in BURST_SENSITIVITY))
+        rows = [("bursts", lambda b: str(b["bursts"])),
+                ("burst starts per second", lambda b: f"{b['rate']:.4f}")]
+        rows += [(f"  per s of side-time, queue {q['lo']}" + ("+" if q["hi"] >= QUEUE_BUCKETS[-1][1] else f"-{q['hi']}"), lambda b, i=i: fmt_num(b["queue"][i]["rate"], 4))
+                 for i, q in enumerate(bs[0]["queue"])]
+        rows += [("length mean / median / p90 / max", lambda b: f"{b['length']['mean']:.2f}/{b['length']['median']}/{b['length']['p90']}/{b['length']['max']}")]
+        rows += [(f"  length {lo}" + ("+" if hi is None else "" if lo == hi else f"-{hi}"), lambda b, i=i: pc(b["length"]["buckets"][i]["share_bursts"]))
+                 for i, (lo, hi) in enumerate(BURST_BUCKETS)]
+        rows += [("gap within burst median / p90", lambda b: f"{secs(b['gaps']['median_s'])}/{secs(b['gaps']['p90_s'])}"),
+                 ("first piece size mean / median / p90", lambda b: f"{b['size_first']['mean']:.0f}/{b['size_first']['median']}/{b['size_first']['p90']}"),
+                 ("later piece size mean / median / p90", lambda b: f"{b['size_later']['mean']:.0f}/{b['size_later']['median']}/{b['size_later']['p90']}"),
+                 ("first vs later size KS distance", lambda b: fmt_num(b["size_ks"], 3)),
+                 ("aggressive orders/s implied", lambda b: f"{b['implied_aggressive_rate']:.4f}"),
+                 ("aggressive orders/s measured", lambda b: f"{b['measured_aggressive_rate']:.4f}")]
+        for name, f in rows:
+            print(f"    {name:34s} " + " ".join(f"{f(b):>13s}" for b in bs))
 
 
 if __name__ == "__main__":
