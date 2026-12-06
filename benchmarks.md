@@ -410,3 +410,23 @@
 | f = 0.4 | 2012 Nasdaq | 93.2003 | 16.7650 | 76.4353 | 277 | 0.457 | 0.506 |
 | f = 0.8 | none | -8.045 | -8.045 | 0 | 148 | 0.395 | 0.371 |
 | f = 0.8 | 2012 Nasdaq | 31.8503 | -8.0450 | 39.8953 | 148 | 0.395 | 0.371 |
+
+## Market-maker experiments (Dec 6)
+- Script: mm_experiments.py (standard library only). 26 distinct market-maker settings from experiments A-G (duplicates run once) plus no market maker, on v6 (data\calib\MSFT.params) and v8 (data\calib\MSFT_v8.params), seeds 1-20, 3,600 s each: 1,080 runs.
+- Time: 94.6 s for the runs on a 16-process pool (one run alone takes ~0.75 s), 1 min 35 s end to end. A second full run gave identical tables.
+- Disk: 550 MB in data\mm\ after deleting each run's _message.csv and _orders.txt (about 5.7 of its 6.2 MB).
+- Baseline (offset 0, size 100, skew 0.5, limit 1000, eager, latency 0, rebate $0.0020, take fee $0.0030), $ per hour, mean ± s.e. over 20 seeds: net 93.21 ± 4.34 (v6), 26.42 ± 13.88 (v8; seed 16 loses 220.85, the other 19 average 39.44); rebates 61.85 / 90.70; gross trading profit 31.37 / -64.27.
+- Best setting and paired change in net profit from the baseline ($ per hour):
+
+| Experiment | Best v6 | Best v8 | Agree? |
+|---|---|---|---|
+| A. Offset 0-3 | offset 0 (others -69 to -83) | offset 0 (offset 1 -3.39 ± 13.77) | yes |
+| B. Eager vs patient tol 1-3 | eager (patient -45 to -54) | patient tol 1 (+31.51 ± 14.18) | no |
+| C. Skew 0-2 | 0.25 (+13.68 ± 10.12, noise) | 0 (+72.40 ± 21.03, at the inventory limit) | partly: skew 1-2 hurts on both |
+| D. Latency 0-200 ms | 0 ms (1 ms -18.38 ± 7.52) | 5 ms (+34.35 ± 16.08) | only that 200 ms hurts |
+| E. Informed f 0-0.8 | f = 0 (f = 0.8 -117.99 ± 7.87) | f = 0 (f = 0.8 -112.04 ± 18.52) | yes |
+| F. Rebate 0 / 0.0020 / 0.0029 | 0.0029 (+27.83 ± 1.02, accounting only) | 0.0029 (+40.81 ± 1.21) | yes |
+| G. Offset x informed | f = 0.8: offset 3 (21.99 ± 3.21) | f = 0.8: offset 2 (9.24 ± 3.83) | yes: wider is better as f grows |
+
+- Market impact of the baseline market maker (paired, same seeds): background trades per second -5.5% (v6) / -3.7% (v8), mid moves +5.8% / -4.5%; no change beyond 2 s.e.
+- Results, tables and conclusions: docs/market-maker.md, "Results".

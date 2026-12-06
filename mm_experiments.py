@@ -1,0 +1,436 @@
+import argparse
+import csv
+import math
+import os
+import re
+import statistics
+import subprocess
+import sys
+import time
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+SIM = ROOT / "build" / ("sim.exe" if (ROOT / "build" / "sim.exe").is_file() else "sim")
+OUT = ROOT / "data" / "mm"
+MARKETS = (("v6", ROOT / "data" / "calib" / "MSFT.params"), ("v8", ROOT / "data" / "calib" / "MSFT_v8.params"))
+SECONDS = 3600
+SIGMA = "0.4004"
+TICK = 0.01
+ORDER = ("offset", "size", "skew", "limit", "policy", "tol", "latency", "rebate", "take_fee", "informed")
+BASE = {"offset": "0", "size": "100", "skew": "0.5", "limit": "1000", "policy": "eager", "tol": "0",
+        "latency": "0", "rebate": "0.0020", "take_fee": "0.0030", "informed": "0"}
+NOMM = "no-mm"
+BUCKETS = (("0", 0, 0), ("1-2", 1, 2), ("3-5", 3, 5), ("6-10", 6, 10), (">10", 11, None))
+DELETE = ("_message.csv", "_orders.txt")
+
+EXPERIMENTS = [
+    ("A", "Quote offset", [(f"offset {k}", {"offset": str(k)}) for k in range(4)]),
+    ("B", "Policy", [("eager", {})] + [(f"patient tol {t}", {"policy": "patient", "tol": str(t)}) for t in (1, 2, 3)]),
+    ("C", "Inventory skew", [(f"skew {s}", {"skew": s}) for s in ("0", "0.25", "0.5", "1", "2")]),
+    ("D", "Latency", [(f"latency {l} ms", {"latency": str(l)}) for l in (0, 1, 5, 20, 50, 200)]),
+    ("E", "Informed flow (stress test)", [(f"f = {f}", {"informed": f}) for f in ("0", "0.4", "0.8")]),
+    ("F", "Rebate tier", [("rebate $0", {"rebate": "0"}), ("rebate $0.0020 (base)", {"rebate": "0.0020"}),
+                          ("rebate $0.0029 (high tier)", {"rebate": "0.0029"})]),
+    ("G", "Offset x informed flow", [(f"offset {k}, f = {f}", {"offset": str(k), "informed": f})
+                                     for k in range(4) for f in ("0", "0.4", "0.8")]),
+]
+
+METRICS = [
+    ("net", "Net profit ($)", 2),
+    ("gross", "Gross trading profit ($)", 2),
+    ("rebates", "Rebates ($)", 2),
+    ("fees", "Fees ($)", 2),
+    ("fills", "Fills per hour", 1),
+    ("taker_fills", "Taker fills per hour", 1),
+    ("shares", "Shares traded", 0),
+    ("nps", "Net profit per share ($)", 5),
+    ("nps_ticks", "Net profit per share (ticks)", 3),
+    ("mk1", "Markout 1 s (ticks)", 3),
+    ("mk10", "Markout 10 s (ticks)", 3),
+    ("mk60", "Markout 60 s (ticks)", 3),
+    ("maxinv", "Max absolute inventory", 0),
+    ("maxdd", "Max drawdown ($)", 2),
+    ("bg_tps", "Background trades per second", 3),
+    ("moves", "Mid moves per hour", 1),
+]
+DECIMALS = {k: d for k, _, d in METRICS}
+
+RE_FILLS = re.compile(r"mm: (\d+) fills \([^,]*, (\d+) as taker\), buy volume (\d+), sell volume (\d+)")
+RE_INV = re.compile(r"max absolute inventory (\d+)")
+RE_NET = re.compile(r"mm: net profit (-?[\d.]+) = gross trading profit (-?[\d.]+) \+ rebates earned (-?[\d.]+) - fees paid (-?[\d.]+)")
+RE_TOTAL = re.compile(r"mm: total profit (-?[\d.]+)")
+RE_MK = re.compile(r"1s (\S+) \(\d+ fills\) 10s (\S+) \(\d+ fills\) 60s (\S+) \(\d+ fills\)")
+RE_DD = re.compile(r"max drawdown (-?[\d.]+)")
+RE_MOVES = re.compile(r"sim: (\d+) mid-price moves")
+RE_TRADES = re.compile(r"sim: \d+ orders, \d+ cancels, (\d+) trades")
+RE_TRADE = re.compile(r"TRADE buy #(\d+) sell #(\d+) ")
+
+
+def setting_params(overrides):
+    p = dict(BASE)
+    p.update(overrides)
+    return p
+
+
+def setting_name(params):
+    if params is None:
+        return NOMM
+    diff = [f"{k}-{params[k]}" for k in ORDER if params[k] != BASE[k]]
+    return "_".join(diff) if diff else "base"
+
+
+def sim_args(params):
+    if params is None:
+        return []
+    args = ["mm=1"] + [f"{k}={params[k]}" for k in ORDER]
+    if float(params["informed"]) > 0:
+        args.append(f"sigma={SIGMA}")
+    return args
+
+
+def bucket_of(ahead):
+    for i, (_, lo, hi) in enumerate(BUCKETS):
+        if ahead >= lo and (hi is None or ahead <= hi):
+            return i
+    return len(BUCKETS) - 1
+
+
+def num(s):
+    return None if s == "n/a" else float(s)
+
+
+def run_job(job):
+    market, params_path, name, args, seed, reuse = job
+    folder = OUT / market / name
+    folder.mkdir(parents=True, exist_ok=True)
+    prefix = folder / f"s{seed:02d}"
+    err_path = Path(f"{prefix}.err")
+    if not (reuse and err_path.is_file() and Path(f"{prefix}_trades.txt").is_file()):
+        cmd = [str(SIM), str(params_path), str(seed), str(SECONDS), str(prefix)] + args
+        p = subprocess.run(cmd, capture_output=True, text=True)
+        if p.returncode != 0:
+            raise RuntimeError(f"sim failed: {' '.join(cmd)} (exit {p.returncode})\n{p.stderr}")
+        for s in DELETE:
+            Path(f"{prefix}{s}").unlink(missing_ok=True)
+        err_path.write_text(p.stderr, encoding="utf-8")
+    err = err_path.read_text(encoding="utf-8")
+    r = {"market": market, "setting": name, "seed": seed}
+    r["moves"] = float(RE_MOVES.search(err).group(1)) * 3600.0 / SECONDS
+    total_trades = int(RE_TRADES.search(err).group(1))
+    mm_ids = set()
+    if args:
+        with open(f"{prefix}_mm_orders.csv", newline="") as f:
+            orders = list(csv.DictReader(f))
+        mm_ids = {o["order_id"] for o in orders}
+    background = 0
+    with open(f"{prefix}_trades.txt") as f:
+        for line in f:
+            m = RE_TRADE.match(line)
+            if m and m.group(1) not in mm_ids and m.group(2) not in mm_ids:
+                background += 1
+    r["total_tps"] = total_trades / SECONDS
+    r["bg_tps"] = background / SECONDS
+    if not args:
+        return r
+    fl = RE_FILLS.search(err)
+    r["fills"] = int(fl.group(1)) * 3600.0 / SECONDS
+    r["taker_fills"] = int(fl.group(2)) * 3600.0 / SECONDS
+    r["shares"] = int(fl.group(3)) + int(fl.group(4))
+    r["maxinv"] = int(RE_INV.search(err).group(1))
+    m = RE_NET.search(err)
+    if m:
+        r["net"], r["gross"], r["rebates"], r["fees"] = (float(x) for x in m.groups())
+    else:
+        r["net"] = r["gross"] = float(RE_TOTAL.search(err).group(1))
+        r["rebates"] = r["fees"] = 0.0
+    r["nps"] = r["net"] / r["shares"] if r["shares"] else None
+    r["nps_ticks"] = r["nps"] / TICK if r["shares"] else None
+    r["mk1"], r["mk10"], r["mk60"] = (num(x) for x in RE_MK.search(err).groups())
+    r["maxdd"] = float(RE_DD.search(err).group(1))
+    placed = [0] * len(BUCKETS)
+    order_bucket = {}
+    for o in orders:
+        b = bucket_of(int(o["ahead"]))
+        placed[b] += 1
+        order_bucket[o["order_id"]] = b
+    filled_ids = [set() for _ in BUCKETS]
+    fills = [0] * len(BUCKETS)
+    mk = [[[0.0, 0.0, 0.0, 0] for _ in BUCKETS] for _ in range(2)]
+    with open(f"{prefix}_mm_fills.csv", newline="") as f:
+        for row in csv.DictReader(f):
+            b = bucket_of(int(row["ahead"]))
+            fills[b] += 1
+            filled_ids[b].add(row["order_id"])
+            q = int(row["qty"])
+            mid = float(row["mid"])
+            sign = 1.0 if row["side"] == "BUY" else -1.0
+            for h, col in enumerate(("mid_1s", "mid_10s")):
+                if row[col]:
+                    x = sign * (mid - float(row[col])) / TICK
+                    acc = mk[h][b]
+                    acc[0] += q
+                    acc[1] += q * x
+                    acc[2] += q * x * x
+                    acc[3] += 1
+    r["queue"] = {"placed": placed, "filled": [len(s) for s in filled_ids], "fills": fills, "mk": mk}
+    return r
+
+
+def mean_se(vals):
+    vals = [v for v in vals if v is not None]
+    if not vals:
+        return None, None, 0
+    m = statistics.fmean(vals)
+    se = statistics.stdev(vals) / math.sqrt(len(vals)) if len(vals) > 1 else 0.0
+    return m, se, len(vals)
+
+
+def fmt(m, se, d):
+    if m is None:
+        return "-"
+    return f"{m:,.{d}f} ± {se:,.{d}f}"
+
+
+def render_text(header, rows):
+    widths = [max(len(str(r[i])) for r in [header] + rows) for i in range(len(header))]
+    out = ["  ".join(str(c).ljust(widths[j]) if j == 0 else str(c).rjust(widths[j]) for j, c in enumerate(header)),
+           "  ".join("-" * w for w in widths)]
+    for r in rows:
+        out.append("  ".join(str(c).ljust(widths[j]) if j == 0 else str(c).rjust(widths[j]) for j, c in enumerate(r)))
+    return "\n".join(out)
+
+
+def render_md(header, rows):
+    esc = lambda c: str(c).replace("|", "\\|")
+    out = ["| " + " | ".join(esc(c) for c in header) + " |", "|" + "---|" * len(header)]
+    for r in rows:
+        out.append("| " + " | ".join(esc(c) for c in r) + " |")
+    return "\n".join(out)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Market-maker experiments on the v6 and v8 MSFT simulators")
+    ap.add_argument("--seeds", type=int, default=20)
+    ap.add_argument("--jobs", type=int, default=os.cpu_count())
+    ap.add_argument("--reuse", action="store_true")
+    a = ap.parse_args()
+    sys.stdout.reconfigure(encoding="utf-8")
+    if not SIM.is_file():
+        sys.exit(f"{SIM} not found; build first")
+    for _, path in MARKETS:
+        if not path.is_file():
+            sys.exit(f"{path} not found")
+    seeds = list(range(1, a.seeds + 1))
+    settings = {}
+    for _, _, rows in EXPERIMENTS:
+        for _, ov in rows:
+            p = setting_params(ov)
+            settings.setdefault(setting_name(p), p)
+    base_name = setting_name(BASE)
+    all_settings = dict(settings)
+    all_settings[NOMM] = None
+    jobs = [(mk, str(path), name, sim_args(p), s, a.reuse) for mk, path in MARKETS for name, p in all_settings.items() for s in seeds]
+    print(f"{len(settings)} distinct market-maker settings + no market maker, {len(MARKETS)} markets, {len(seeds)} seeds: "
+          f"{len(jobs)} simulated hours on {a.jobs} processes", flush=True)
+    t0 = time.perf_counter()
+    with ProcessPoolExecutor(max_workers=a.jobs) as ex:
+        results = list(ex.map(run_job, jobs, chunksize=4))
+    elapsed = time.perf_counter() - t0
+    print(f"Runs finished in {elapsed:.1f} s", flush=True)
+
+    runs = {}
+    for r in results:
+        runs[(r["market"], r["setting"], r["seed"])] = r
+
+    def vals(mk, name, key):
+        return [runs[(mk, name, s)].get(key) for s in seeds]
+
+    def stat(mk, name, key):
+        return mean_se(vals(mk, name, key))
+
+    def paired(mk, name, key, ref=base_name):
+        return mean_se([runs[(mk, name, s)][key] - runs[(mk, ref, s)][key] for s in seeds])
+
+    def sharpe(mk, name):
+        v = vals(mk, name, "net")
+        sd = statistics.stdev(v)
+        return sd, (statistics.fmean(v) / sd if sd > 0 else None)
+
+    csv_rows = []
+    for mk, _ in MARKETS:
+        for name in all_settings:
+            keys = ["bg_tps", "total_tps", "moves"] if name == NOMM else [k for k, _, _ in METRICS] + ["total_tps"]
+            for key in keys:
+                m, se, n = stat(mk, name, key)
+                csv_rows.append(["summary", "", name, mk, key, m, se, n])
+            if name != NOMM:
+                sd, sr = sharpe(mk, name)
+                csv_rows.append(["summary", "", name, mk, "net_sd", sd, "", len(seeds)])
+                csv_rows.append(["summary", "", name, mk, "net_mean_over_sd", sr, "", len(seeds)])
+                for key in ("net", "fills"):
+                    m, se, n = paired(mk, name, key)
+                    csv_rows.append(["paired_vs_base", "", name, mk, key, m, se, n])
+
+    text = [f"Market-maker experiments: {len(seeds)} seeds x {SECONDS} s per setting and market; "
+            f"{len(jobs)} runs in {elapsed:.1f} s on {a.jobs} processes",
+            "Mean ± standard error across seeds. Δ = paired difference from the baseline (same seed and market); "
+            "the background diverges once the market maker starts trading, so pairing removes only part of the noise.",
+            "Baseline: " + " ".join(f"{k}={BASE[k]}" for k in ORDER), ""]
+    md = []
+
+    def table(title, header, rows):
+        text.append(title)
+        text.append(render_text(header, rows))
+        text.append("")
+        md.append(f"**{title}**")
+        md.append("")
+        md.append(render_md(header, rows))
+        md.append("")
+
+    def two(label):
+        return [f"{label} v6", f"{label} v8"]
+
+    for code, title, rows in EXPERIMENTS:
+        names = [(lbl + (" (baseline)" if setting_name(setting_params(ov)) == base_name else ""), setting_name(setting_params(ov))) for lbl, ov in rows]
+        for lbl, name in names:
+            for mk, _ in MARKETS:
+                for key in [k for k, _, _ in METRICS]:
+                    m, se, n = stat(mk, name, key)
+                    csv_rows.append(["experiment", code, name, mk, key, m, se, n])
+        prof = []
+        act = []
+        risk = []
+        for lbl, name in names:
+            p_row, a_row, r_row = [lbl], [lbl], [lbl]
+            cells = {}
+            for mk, _ in MARKETS:
+                c = {}
+                for key in ("net", "gross", "rebates", "fees", "fills", "shares", "nps", "nps_ticks", "mk1", "mk10", "mk60", "maxinv", "maxdd"):
+                    m, se, _ = stat(mk, name, key)
+                    c[key] = fmt(m, se, DECIMALS[key])
+                for key, d in (("net", 2), ("fills", 1)):
+                    m, se, _ = paired(mk, name, key)
+                    c["d" + key] = "0" if name == base_name else fmt(m, se, d)
+                sd, sr = sharpe(mk, name)
+                c["sd"] = f"{sd:,.2f}"
+                c["sr"] = "-" if sr is None else f"{sr:.2f}"
+                cells[mk] = c
+            for key in ("net", "dnet", "gross", "rebates", "fees", "sd", "sr"):
+                p_row += [cells[mk][key] for mk, _ in MARKETS]
+            for key in ("fills", "dfills", "shares", "nps", "nps_ticks"):
+                a_row += [cells[mk][key] for mk, _ in MARKETS]
+            for key in ("mk1", "mk10", "mk60", "maxinv", "maxdd"):
+                r_row += [cells[mk][key] for mk, _ in MARKETS]
+            prof.append(p_row)
+            act.append(a_row)
+            risk.append(r_row)
+        table(f"{code}. {title}: profit per hour ($)",
+              ["Setting"] + two("Net") + two("Δ net") + two("Gross") + two("Rebates") + two("Fees") + two("SD net") + two("Mean/SD"), prof)
+        table(f"{code}. {title}: activity",
+              ["Setting"] + two("Fills/h") + two("Δ fills") + two("Shares") + two("Net/share $") + two("Net/share ticks"), act)
+        table(f"{code}. {title}: markouts (ticks, + = against the market maker) and risk",
+              ["Setting"] + two("Markout 1 s") + two("Markout 10 s") + two("Markout 60 s") + two("Max |inv|") + two("Max drawdown $"), risk)
+
+    cost = []
+    for k in range(4):
+        row = [f"offset {k}"]
+        ref = setting_name(setting_params({"offset": str(k)}))
+        for f in ("0.4", "0.8"):
+            name = setting_name(setting_params({"offset": str(k), "informed": f}))
+            for mk, _ in MARKETS:
+                m, se, n = paired(mk, name, "net", ref)
+                csv_rows.append(["informed_cost", "G", name, mk, "net_minus_same_offset_f0", m, se, n])
+                row.append(fmt(m, se, 2))
+        for f in ("0.4", "0.8"):
+            name = setting_name(setting_params({"offset": str(k), "informed": f}))
+            for mk, _ in MARKETS:
+                m, se, n = paired(mk, name, "gross", ref)
+                csv_rows.append(["informed_cost", "G", name, mk, "gross_minus_same_offset_f0", m, se, n])
+                row.append(fmt(m, se, 2))
+        cost.append(row)
+    table("G. Cost of informed flow at each offset: paired change from f = 0 at the same offset ($ per hour)",
+          ["Offset"] + two("Δ net f=0.4") + two("Δ net f=0.8") + two("Δ gross f=0.4") + two("Δ gross f=0.8"), cost)
+
+    for cond_label, cond in (("baseline", base_name), ("informed f = 0.8", setting_name(setting_params({"informed": "0.8"})))):
+        qrows = []
+        pooled = {}
+        for mk, _ in MARKETS:
+            placed = [0] * len(BUCKETS)
+            filled = [0] * len(BUCKETS)
+            fills = [0] * len(BUCKETS)
+            acc = [[[0.0, 0.0, 0.0, 0] for _ in BUCKETS] for _ in range(2)]
+            for s in seeds:
+                q = runs[(mk, cond, s)]["queue"]
+                for b in range(len(BUCKETS)):
+                    placed[b] += q["placed"][b]
+                    filled[b] += q["filled"][b]
+                    fills[b] += q["fills"][b]
+                    for h in range(2):
+                        for i in range(4):
+                            acc[h][b][i] += q["mk"][h][b][i]
+            pooled[mk] = (placed, filled, fills, acc)
+        for b, (bl, _, _) in enumerate(BUCKETS):
+            row = [bl]
+            cols = {}
+            for mk, _ in MARKETS:
+                placed, filled, fills, acc = pooled[mk]
+                c = {"placed": f"{placed[b]:,}", "fills": f"{fills[b]:,}",
+                     "share": f"{100.0 * filled[b] / placed[b]:.1f}%" if placed[b] else "-"}
+                csv_rows.append(["queue", cond_label, bl, mk, "placed_orders", placed[b], "", len(seeds)])
+                csv_rows.append(["queue", cond_label, bl, mk, "filled_orders", filled[b], "", len(seeds)])
+                csv_rows.append(["queue", cond_label, bl, mk, "fills", fills[b], "", len(seeds)])
+                csv_rows.append(["queue", cond_label, bl, mk, "share_filled", filled[b] / placed[b] if placed[b] else None, "", len(seeds)])
+                for h, hl in enumerate(("mk1", "mk10")):
+                    w, wx, wxx, n = acc[h][b]
+                    if w > 0:
+                        m = wx / w
+                        se = math.sqrt(max(wxx / w - m * m, 0.0)) / math.sqrt(n)
+                        c[hl] = fmt(m, se, 3)
+                        csv_rows.append(["queue", cond_label, bl, mk, hl, m, se, n])
+                    else:
+                        c[hl] = "-"
+                cols[mk] = c
+            for key in ("placed", "fills", "share", "mk1", "mk10"):
+                row += [cols[mk][key] for mk, _ in MARKETS]
+            qrows.append(row)
+        table(f"Queue position, {cond_label}: all fills of {len(seeds)} seeds pooled, bucketed by orders ahead when placed "
+              f"(markout: quantity-weighted mean ± per-fill standard error, ticks)",
+              ["Orders ahead"] + two("Placed") + two("Fills") + two("Filled share") + two("Markout 1 s") + two("Markout 10 s"), qrows)
+
+    irows = []
+    for key, label, d in (("bg_tps", "Background trades per second", 3), ("total_tps", "All trades per second", 3), ("moves", "Mid moves per hour", 1)):
+        row = [label]
+        for mk, _ in MARKETS:
+            m0, se0, _ = stat(mk, NOMM, key)
+            m1, se1, _ = stat(mk, base_name, key)
+            dm, dse, n = paired(mk, base_name, key, NOMM)
+            csv_rows.append(["impact", "", base_name, mk, key + "_minus_no_mm", dm, dse, n])
+            row += [fmt(m0, se0, d), fmt(m1, se1, d), fmt(dm, dse, d), f"{100.0 * dm / m0:+.1f}%"]
+        irows.append(row)
+    table("Market impact: no market maker vs baseline market maker (same seeds); Δ = paired difference",
+          ["Statistic", "No MM v6", "Baseline MM v6", "Δ v6", "Δ% v6", "No MM v8", "Baseline MM v8", "Δ v8", "Δ% v8"], irows)
+
+    OUT.mkdir(parents=True, exist_ok=True)
+    with open(OUT / "results.csv", "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["section", "experiment", "setting", "market", "metric", "mean", "se", "n"])
+        for r in csv_rows:
+            w.writerow([("" if x is None else (f"{x:.6g}" if isinstance(x, float) else x)) for x in r])
+    keys = ["market", "setting", "seed", "net", "gross", "rebates", "fees", "fills", "taker_fills", "shares", "nps", "nps_ticks",
+            "mk1", "mk10", "mk60", "maxinv", "maxdd", "bg_tps", "total_tps", "moves"]
+    with open(OUT / "runs.csv", "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(keys)
+        for r in results:
+            w.writerow(["" if r.get(k) is None else r.get(k) for k in keys])
+    (OUT / "tables.md").write_text("\n".join(md), encoding="utf-8")
+    report = "\n".join(text)
+    (OUT / "report.txt").write_text(report, encoding="utf-8")
+    print(report)
+    print(f"Wrote {OUT / 'results.csv'}, {OUT / 'runs.csv'}, {OUT / 'tables.md'}, {OUT / 'report.txt'}")
+    print(f"Total time {time.perf_counter() - t0:.1f} s")
+
+
+if __name__ == "__main__":
+    main()
