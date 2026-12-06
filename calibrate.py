@@ -31,6 +31,11 @@ PLACEBO_STEP = 1.0
 QUIET = 1.0
 ADVERSE_HORIZONS = [0, 1, 5, 10, 30, 60]
 ADVERSE_BLOCK = 300.0
+JUMP = (0, 1)
+JUMP_PARTS = ["same-side trades", "opposite-side trades", "cancels, hit side", "cancels, other side", "new orders, hit side", "new orders, other side"]
+CLUSTER_GAPS = [("same timestamp", 0.0, 0.0), ("0-1 ms", 0.0, 0.001), ("1-10 ms", 0.001, 0.01), ("10-100 ms", 0.01, 0.1), ("100 ms-1 s", 0.1, 1.0), ("> 1 s", 1.0, math.inf)]
+BURST_GAP = 0.1
+BURST_BUCKETS = [(1, 1), (2, 2), (3, 3), (4, 5), (6, 10), (11, None)]
 PLACE_BUCKETS = [("improve", -1000000, -1), ("join", 0, 0), ("behind 1-2", 1, 2), ("behind 3-5", 3, 5), ("behind 6-20", 6, 20), ("behind 21+", 21, 1000000)]
 
 
@@ -397,14 +402,57 @@ def life_hist(lives):
     }
 
 
-def adverse_moves(execs, aggressor, mid_t, mid_v, start, end):
+class MidChanges:
+    """Every change of the mid, attributed to the event that caused it.
+
+    cum[c] is the running sum of mid changes caused by category c = 2 * kind + side, kind 0 execution, 1 cancel,
+    2 new order, side 0 for events on the bid, 1 on the ask. While one side is empty there is no mid; the change is
+    then counted, against the last two-sided mid, at the event that makes the book two-sided again.
+    """
+
+    def __init__(self):
+        self.t = array("d")
+        self.cum = [array("d", [0.0]) for _ in range(6)]
+        self.last = math.nan
+
+    def add(self, t, etype, direction, m):
+        if math.isnan(m):
+            return
+        if not math.isnan(self.last) and m != self.last:
+            c = 2 * (0 if etype == 4 else 1 if etype in (2, 3) else 2) + (0 if direction == 1 else 1)
+            self.t.append(t)
+            for k, a in enumerate(self.cum):
+                a.append(a[-1] + (m - self.last if k == c else 0.0))
+        self.last = m
+
+    def parts(self, t0, t1, direction):
+        """Move against a resting order of side direction from changes in (t0, t1], by JUMP_PARTS."""
+        j0 = bisect.bisect_right(self.t, t0)
+        j1 = bisect.bisect_right(self.t, t1)
+        hit = 0 if direction == 1 else 1
+        out = []
+        for kind in range(3):
+            for side in (hit, 1 - hit):
+                a = self.cum[2 * kind + side]
+                out.append(-direction * (a[j1] - a[j0]))
+        return out
+
+
+def adverse_moves(execs, aggressor, aggs, mid_t, mid_v, changes, start, end):
     """Move of the mid against the resting side of each visible execution, in ticks, weighted by executed quantity.
 
     The mid at execution is the one in force just before the aggressive order's first fill; the later mid is the one in
-    force at t + h (h = 0: just after every event with the execution's timestamp). Only executions from start to end - max(h) with a two-sided book at every point are used, so every
-    horizon uses the same executions. Standard errors are a jackknife over ADVERSE_BLOCK-second blocks of execution time.
+    force at t + h (h = 0: just after every event with the execution's timestamp). Only executions from start to
+    end - max(h) with a two-sided book at every point are used, so every horizon uses the same executions. The move
+    from JUMP[0] to JUMP[1] seconds is also split into the events that caused it (JUMP_PARTS; a cancel or new order
+    can only move the mid at the best price), and the executions are also split by whether another aggressive order on
+    the same side arrives in that interval ("followed" / "not_followed"). Standard errors are a jackknife over ADVERSE_BLOCK-second blocks of
+    execution time.
     """
     last = ADVERSE_HORIZONS[-1]
+    nh = len(ADVERSE_HORIZONS)
+    i0, i1 = ADVERSE_HORIZONS.index(JUMP[0]), ADVERSE_HORIZONS.index(JUMP[1])
+    side_t = {d: [t for t, x in aggs if x == d] for d in (1, -1)}
     rows = []
     dropped = 0
     for t, q, direction, m0, agg in execs:
@@ -414,15 +462,22 @@ def adverse_moves(execs, aggressor, mid_t, mid_v, start, end):
         if m0 is None or any(math.isnan(m) for m in later):
             dropped += 1
             continue
-        rows.append((int((t - start) // ADVERSE_BLOCK), q, agg, [(m0 - m) if direction == 1 else (m - m0) for m in later]))
+        moves = [(m0 - m) if direction == 1 else (m - m0) for m in later]
+        parts = changes.parts(t + JUMP[0], t + JUMP[1], direction)
+        jump = moves[i1] - moves[i0]
+        st = side_t[direction]
+        k = bisect.bisect_right(st, t + JUMP[0])
+        followed = k < len(st) and st[k] <= t + JUMP[1]
+        rows.append((int((t - start) // ADVERSE_BLOCK), q, agg, moves + [jump] + parts + [jump - sum(parts)], followed))
     sizes = sorted(aggressor[a] for a in {r[2] for r in rows})
     med = rank(sizes, 0.5)
 
     def stats(sel):
         qty = sum(r[1] for r in sel)
         blocks = sorted({r[0] for r in sel})
+        nv = nh + len(JUMP_PARTS) + 2
         means, ses = [], []
-        for i in range(len(ADVERSE_HORIZONS)):
+        for i in range(nv):
             num = sum(r[1] * r[3][i] for r in sel)
             means.append(num / qty if qty else None)
             if len(blocks) < 2:
@@ -436,16 +491,61 @@ def adverse_moves(execs, aggressor, mid_t, mid_v, start, end):
             jack = [(num - bn[b]) / (qty - bq[b]) for b in blocks if qty - bq[b] > 0]
             jm = sum(jack) / len(jack)
             ses.append(math.sqrt((len(jack) - 1) / len(jack) * sum((x - jm) ** 2 for x in jack)))
-        return {"executions": len(sel), "aggressors": len({r[2] for r in sel}), "qty": qty, "mean_ticks": means, "block_se_ticks": ses}
+        return {"executions": len(sel), "aggressors": len({r[2] for r in sel}), "qty": qty,
+                "mean_ticks": means[:nh], "block_se_ticks": ses[:nh],
+                "jump": {"parts": ["total"] + JUMP_PARTS + ["residual"], "mean_ticks": means[nh:], "block_se_ticks": ses[nh:]}}
 
     return {
         "horizons_s": ADVERSE_HORIZONS,
+        "jump_s": list(JUMP),
         "window": [start, end - last],
         "dropped_one_side_empty": dropped,
         "aggressor_median": med,
         "all": stats(rows),
         "big": stats([r for r in rows if aggressor[r[2]] > med]),
         "small": stats([r for r in rows if aggressor[r[2]] <= med]),
+        "followed": stats([r for r in rows if r[4]]),
+        "not_followed": stats([r for r in rows if not r[4]]),
+    }
+
+
+def clustering(aggs, start, end):
+    """Side clustering of aggressive orders (an aggressor = executions with the same timestamp and resting side).
+
+    For each pair of consecutive aggressors from start to end: whether the second is on the same side, by the time
+    between them (bins are (lo, hi] seconds). Same-side executions with the same timestamp are one aggressor unless
+    another message (such as a hidden execution) comes between them, so pairs with no time between them get their own
+    row. A burst is a run of same-side aggressors
+    each less than BURST_GAP seconds after the previous one.
+    """
+    a = [x for x in aggs if start <= x[0] <= end]
+    n = Counter()
+    same = Counter()
+    for (t0, d0), (t1, d1) in zip(a, a[1:]):
+        g = t1 - t0
+        name = next(nm for nm, lo, hi in CLUSTER_GAPS if (g == 0 if hi == 0 else lo < g <= hi))
+        n[name] += 1
+        same[name] += d0 == d1
+    runs = []
+    for k, (t, d) in enumerate(a):
+        if k and d == a[k - 1][1] and t - a[k - 1][0] < BURST_GAP:
+            runs[-1] += 1
+        else:
+            runs.append(1)
+    total = sum(n.values())
+    return {
+        "aggressors": len(a),
+        "p_same": share(sum(same.values()), total),
+        "by_gap": [{"name": nm, "pairs": n[nm], "same": same[nm], "p_same": share(same[nm], n[nm])} for nm, _, _ in CLUSTER_GAPS],
+        "bursts": {
+            "count": len(runs),
+            "mean_len": round(sum(runs) / len(runs), 4) if runs else None,
+            "max_len": max(runs) if runs else None,
+            "buckets": [{"lo": lo, "hi": hi, "bursts": sum(1 for x in runs if x >= lo and (hi is None or x <= hi)),
+                         "share_bursts": share(sum(1 for x in runs if x >= lo and (hi is None or x <= hi)), len(runs)),
+                         "share_aggressors": share(sum(x for x in runs if x >= lo and (hi is None or x <= hi)), len(a))}
+                        for lo, hi in BURST_BUCKETS],
+        },
     }
 
 
@@ -469,6 +569,8 @@ def measure(path, ticker, date, origin, end):
     execs = []
     mid_t = array("d", [origin])
     mid_v = array("d", [math.nan])
+    changes = MidChanges()
+    aggs = []
     lives = []
     lives_by_place = []
     fate = Counter()
@@ -510,6 +612,7 @@ def measure(path, ticker, date, origin, end):
                     aggressor.append(size)
                     flow.aggressor_start(t, direction, st)
                     exec_mid = None if st[0] is None or st[1] is None else (st[0] + st[1]) / 2
+                    aggs.append((t, direction))
                 execs.append((t, size, direction, exec_mid, len(aggressor) - 1))
                 last_exec = key
             else:
@@ -557,6 +660,7 @@ def measure(path, ticker, date, origin, end):
             if not (m == mid_v[-1] or (math.isnan(m) and math.isnan(mid_v[-1]))):
                 mid_t.append(t)
                 mid_v.append(m)
+            changes.add(t, etype, direction, m)
             up = flow.transition(t, etype, prev, st)
             if up is not None:
                 snaps.append((t, up, *snapshot(orders, st, up)))
@@ -640,7 +744,8 @@ def measure(path, ticker, date, origin, end):
         },
         "targets": {k: after[k] for k in ("spread", "mid_change", "best_depth", "queue_at_trade")},
         "warmup_effect": {k: {"all_events": a[k], "after_warmup": b[k]} for k in a},
-        "adverse_move": adverse_moves(execs, aggressor, mid_t, mid_v, origin + WARMUP, end),
+        "adverse_move": adverse_moves(execs, aggressor, aggs, mid_t, mid_v, changes, origin + WARMUP, end),
+        "aggressor_clustering": clustering(aggs, origin + WARMUP, end),
     }
 
 
@@ -887,6 +992,14 @@ def main():
         for key, name in (("all", "all"), ("big", f"aggressor > {a['aggressor_median']}"), ("small", f"aggressor <= {a['aggressor_median']}")):
             g = a[key]
             print(f"    {name:22s} {g['executions']:6d} " + " ".join(f"{fmt_num(m, 3)} +- {fmt_num(e, 3)}".rjust(14) for m, e in zip(g["mean_ticks"], g["block_se_ticks"])))
+        j = a["all"]["jump"]
+        print(f"    move from {a['jump_s'][0]} s to {a['jump_s'][1]} s, by the events that caused it: "
+              + "; ".join(f"{nm} {fmt_num(m, 3)}" for nm, m in zip(j["parts"], j["mean_ticks"])))
+        c = r["aggressor_clustering"]
+        print(f"    next aggressive order on the same side: {pc(c['p_same'])} overall; by time since the previous one: "
+              + "; ".join(f"{g['name']} {pc(g['p_same'])} of {g['pairs']}" for g in c["by_gap"]))
+        print(f"    bursts (same side, each < {BURST_GAP * 1000:g} ms after the previous): {c['bursts']['count']}, mean length {fmt_num(c['bursts']['mean_len'])},"
+              f" longest {c['bursts']['max_len']}")
 
 
 if __name__ == "__main__":

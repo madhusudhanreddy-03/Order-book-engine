@@ -364,6 +364,9 @@ python calibrate.py              # reads data\lobster\*_message_50.csv; writes d
 mkdir data\sim                   # once; the simulator does not create folders
 .\build\sim.exe data\calib\MSFT.params 1 3600 data\sim\run   # <params file> <seed> <seconds> <out prefix>: writes run_orders.txt, run_trades.txt, run_message.csv
 python validate.py MSFT 20 v5    # 20 seeds against the real hour; with a label, also writes data\sim\validation_MSFT_v5.txt
+python validate.py MSFT 20 v4 --params data\calib\MSFT_v4.params   # the same with another parameter file
+python adverse.py MSFT --sim v5=data\calib\MSFT.params --sim v4=data\calib\MSFT_v4.params   # mid move against resting orders after trades, its causes, and clustering of aggressive orders; writes data\sim\adverse_MSFT.txt
+python adverse.py AAPL           # real hour only
 python sim_check.py              # ob and brute must reproduce the simulator's trades exactly; exits with 1 otherwise
 ```
 
