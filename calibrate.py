@@ -950,7 +950,9 @@ def life_cells(raw):
     return cells
 
 
-def params_text(r, raw):
+def params_text(r, raw, v7=False):
+    """Simulator input for the main version, v6. With v7, also the first-piece sizes by queue and the re-placement
+    lines that v7 reads (a negative result, kept for reproducibility; see README.md, "Market simulator")."""
     window = r["window_seconds"]
     h = r["placement"]["histogram"]
     place = [(d, c) for d, c in zip(range(h["min"], h["max"] + 1), h["counts"]) if c]
@@ -994,11 +996,12 @@ def params_text(r, raw):
         lines.append(hist_line("burst_gap", life_pairs(b["gaps"])))
         lines.append(hist_line("burst_size_first", sorted(Counter(b["first"]).items())))
         lines.append(hist_line("burst_size_later", sorted(Counter(b["later"]).items())))
-        for q, v in zip(b["queue"], b["first_by_queue"]):
-            if v:
-                lines.append(hist_line(f"burst_size_first_queue {q['lo']} {q['hi']}", sorted(Counter(v).items())))
+        if v7:
+            for q, v in zip(b["queue"], b["first_by_queue"]):
+                if v:
+                    lines.append(hist_line(f"burst_size_first_queue {q['lo']} {q['hi']}", sorted(Counter(v).items())))
     rp = raw["replacement"]
-    if any(w["excess"] for g in rp for w in g["windows"]) and all(g["placement"] for g in rp):
+    if v7 and any(w["excess"] for g in rp for w in g["windows"]) and all(g["placement"] for g in rp):
         lines.append(f"replace_near {REPLACE_NEAR}")
         lines.append(f"replace_after_move {REPLACE_AFTER_MOVE:g}")
         for name, g in zip(REPLACE_GROUPS, rp):
@@ -1051,7 +1054,10 @@ def main():
         print(f"  wrote {out.relative_to(ROOT)}")
         par = OUT_DIR / f"{r['ticker']}.params"
         par.write_text(params_text(r, raw))
-        print(f"  wrote {par.relative_to(ROOT)}")
+        print(f"  wrote {par.relative_to(ROOT)} (main simulator version, v6)")
+        par = OUT_DIR / f"{r['ticker']}_v7.params"
+        par.write_text(params_text(r, raw, v7=True))
+        print(f"  wrote {par.relative_to(ROOT)} (v7)")
         res.append(r)
     print()
 
@@ -1202,12 +1208,12 @@ def main():
         for name, f in rows:
             print(f"    {name:34s} " + " ".join(f"{f(b):>13s}" for b in bs))
         b = r["bursts"][f"{BURST_GAP:g}"]
-        print(f"    first piece size by queue at the opposite best ({BURST_GAP * 1000:g} ms; written to the .params files): "
+        print(f"    first piece size by queue at the opposite best ({BURST_GAP * 1000:g} ms; written to the _v7.params files): "
               + "; ".join(f"{q['lo']}" + ("+" if q["hi"] >= QUEUE_BUCKETS[-1][1] else f"-{q['hi']}") + f" n={z['count']} mean {fmt_num(z['mean'], 0)} median {z['median']}"
                           for q, z in zip(b["queue"], b["size_first_by_queue"])))
     print()
     print(f"Re-placement of cancelled orders, inferred: a full cancel 0-{REPLACE_NEAR} ticks behind the best, then the first new order on the same side"
-          f" with the same size (baseline: the same after {REPLACE_BASELINE} random moments per cancel; written to the .params files):")
+          f" with the same size (baseline: the same after {REPLACE_BASELINE} random moments per cancel; written to the _v7.params files):")
     for r in res:
         rp = r["replacement"]
         print(f"  {r['ticker']}:")

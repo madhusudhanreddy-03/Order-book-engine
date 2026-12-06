@@ -28,8 +28,8 @@ Exits with 1 on any difference, or if a program exits non-zero or crashes
 
 tests/sim_MSFT_vN.params is a tracked copy of data/calib/MSFT_vN.params
 (v4: v5 without the move_cancel lines; v6: v5 plus the burst lines; v7: v6
-plus first-piece sizes by queue and the re-placement lines; data/calib/MSFT.params
-is always the latest version), because data/ is git-ignored and the LOBSTER files
+plus first-piece sizes by queue and the re-placement lines; v6 is the main
+version and data/calib/MSFT.params is a copy of it), because data/ is git-ignored and the LOBSTER files
 are not in the repository. Outputs go in data/sim/ (git-ignored).
 """
 import csv

@@ -2,17 +2,17 @@
 """validate.py <TICKER> <seeds> [label] [--params FILE]: compare the simulator with the real data.
 
 Runs build/sim with FILE (default data/calib/<TICKER>.params, which calibrate.py
-always writes for the latest simulator version) for seeds 1..N over 3600
+writes for the main simulator version, v6) for seeds 1..N over 3600
 simulated seconds, measures every <prefix>_message.csv and the real LOBSTER
 file in data/lobster/ with the same calibrate.py code, and prints each target statistic
 for the real data next to the simulated mean +- standard error across seeds.
-Earlier versions are selected by their file name: data/calib/MSFT_v4.params,
-MSFT_v5.params, MSFT_v6.params, MSFT_v7.params.
+Every version can be selected by its file name: data/calib/MSFT_v4.params,
+MSFT_v5.params, MSFT_v6.params (= MSFT.params), MSFT_v7.params.
 Outputs go in data/sim/ (git-ignored). The table is also written to
 data/sim/validation_<TICKER>_<label>.txt, or without a label to
 data/sim/validation_<params file name>.txt.
 
-Example: python validate.py MSFT 20 --params data/calib/MSFT_v7.params
+Example: python validate.py MSFT 20 --params data/calib/MSFT_v6.params
 """
 import math
 import os
