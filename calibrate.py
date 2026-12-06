@@ -8,7 +8,7 @@ import random
 import re
 import statistics
 import sys
-from collections import Counter
+from collections import Counter, deque
 from pathlib import Path
 
 import convert_lobster
@@ -44,6 +44,11 @@ REPLACE_WINDOWS = [(0.0, 0.001), (0.001, 0.01), (0.01, 0.1), (0.1, 1.0)]
 REPLACE_GROUPS = ["after_move", "other"]
 REPLACE_BASELINE = 5
 PLACE_BUCKETS = [("improve", -1000000, -1), ("join", 0, 0), ("behind 1-2", 1, 2), ("behind 3-5", 3, 5), ("behind 6-20", 6, 20), ("behind 21+", 21, 1000000)]
+PAIR_FALSE_MAX = 0.1
+PAIR_DELAYS = [("same timestamp", 0.0, 0.0), ("0-10 us", 0.0, 1e-5), ("10-100 us", 1e-5, 1e-4), ("0.1-1 ms", 1e-4, 1e-3), ("1-10 ms", 1e-3, 1e-2),
+               ("10-100 ms", 1e-2, 1e-1)]
+CHAIN_BUCKETS = [(0, 0), (1, 1), (2, 2), (3, 5), (6, 10), (11, None)]
+QUOTE_CAUSES = ["emptied by execution", "emptied by cancel or move", "improved by new order", "other"]
 
 
 class Book(convert_lobster.BookShape):
@@ -213,6 +218,7 @@ class Flow:
         self.reversals = Counter()
         self.adv_q = []
         self.opp_q = []
+        self.quotes = Counter()
 
     @staticmethod
     def spread_state(st):
@@ -258,6 +264,16 @@ class Flow:
             self.emptied = 1
         elif a0 is not None and (a1 is None or a1 > a0):
             self.emptied = -1
+        if t >= self.start:
+            for x0, x1, s in ((b0, b1, 1), (a0, a1, -1)):
+                if x0 is None or x1 == x0:
+                    continue
+                worse = x1 is None or (x1 < x0 if s == 1 else x1 > x0)
+                if worse:
+                    cause = QUOTE_CAUSES[0] if etype == 4 else QUOTE_CAUSES[1] if etype in (2, 3) else QUOTE_CAUSES[3]
+                else:
+                    cause = QUOTE_CAUSES[2] if etype == 1 else QUOTE_CAUSES[3]
+                self.quotes[cause] += 1
         if None in (b0, a0, b1, a1) or t < self.start:
             return None
         if a0 - b0 == 1 and a1 - b1 >= 2:
@@ -315,7 +331,8 @@ class Flow:
             "adv_qty_median": rank(sorted(self.adv_q), 0.5),
             "opp_qty_median": rank(sorted(self.opp_q), 0.5),
         }
-        return {"spread": spread, "queue": queue, "gaps": gaps, "wide": wide, "moves": moves}
+        quotes = {k: self.quotes[k] for k in QUOTE_CAUSES}
+        return {"spread": spread, "queue": queue, "gaps": gaps, "wide": wide, "moves": moves, "quotes": quotes}
 
 
 def dist_bucket(d):
@@ -910,6 +927,235 @@ def replacement(cancels, news, start, end):
     return {"near_ticks": REPLACE_NEAR, "after_move_s": REPLACE_AFTER_MOVE, "baseline_moments": REPLACE_BASELINE, "groups": groups}, raw
 
 
+def pair_window(repl):
+    """Longest pairing window for replace pairs: the v7 windows, from the first, in which the random baseline explains at
+    most PAIR_FALSE_MAX of the matches (p_baseline <= PAIR_FALSE_MAX * p_cancel) in both groups of cancels."""
+    w = 0.0
+    for i, (lo, hi) in enumerate(REPLACE_WINDOWS):
+        if all(g["cancels"] == 0 or g["windows"][i]["p_baseline"] <= PAIR_FALSE_MAX * g["windows"][i]["p_cancel"] for g in repl["groups"]):
+            w = hi
+        else:
+            break
+    return w
+
+
+def read_rows(path):
+    rows = []
+    with open(path, newline="") as f:
+        for row in csv.reader(f):
+            if row:
+                rows.append((float(row[0]), int(row[1]), int(row[2]), int(row[3]), int(row[4]) // 100, int(row[5])))
+    return rows
+
+
+def replace_pairs(rows, window):
+    """Replace pairs: each full delete (type 3), in time order, takes the first later new order (type 1) on the same side
+    with the same size, at most window seconds later, that no earlier delete has taken. Returns {add message number:
+    delete message number}."""
+    waiting = {}
+    pair = {}
+    for seq, (t, etype, _, size, _, direction) in enumerate(rows):
+        if etype == 3:
+            waiting.setdefault((direction, size), deque()).append((t, seq))
+        elif etype == 1:
+            q = waiting.get((direction, size))
+            while q and t - q[0][0] > window:
+                q.popleft()
+            if q:
+                pair[seq] = q.popleft()[1]
+    return pair
+
+
+def merged_cells(items, enough):
+    """items: (spread state name, placement, value). Per spread state, adjacent PLACE_BUCKETS are merged until enough(values)."""
+    cells = []
+    for sname, slo, shi in SPREAD_STATES:
+        merged = []
+        for _, lo, hi in PLACE_BUCKETS:
+            v = [x for st, d, x in items if st == sname and d is not None and lo <= d <= hi]
+            if merged and not enough(merged[-1][2]):
+                merged[-1] = [merged[-1][0], hi, merged[-1][2] + v]
+            else:
+                merged.append([lo, hi, v])
+        if len(merged) > 1 and not enough(merged[-1][2]):
+            last = merged.pop()
+            merged[-1] = [merged[-1][0], last[1], merged[-1][2] + last[2]]
+        for lo, hi, v in merged:
+            cells.append((sname, slo, shi, lo, hi, v))
+    return cells
+
+
+def follow_kinds(snaps, move_times, ends, dest_of):
+    """follow_rates() on the cleaned stream: extra moves and extra final cancels after a mid move, each against its own
+    baseline, by side and distance from the new best, in the same windows. Also the placement of moved orders after the
+    move (dest_of), each post-move move weighted by the share of its cell's move rate that is extra."""
+    expo = Counter()
+    cnt = Counter()
+    cohort = Counter()
+    hits = []
+    inf = float("inf")
+    for t0, up, ids, codes in snaps:
+        kind = "placebo" if up is None else "move"
+        k = bisect.bisect_right(move_times, t0)
+        nxt = move_times[k] if k < len(move_times) else inf
+        bounds = [(t0 + a, min(t0 + b, nxt)) for a, b in MOVE_WINDOWS]
+        for oid, code in zip(ids, codes):
+            cohort[(kind, code)] += 1
+            et, how = ends.get(oid, (inf, None))
+            for w, (lo, hi) in enumerate(bounds):
+                if hi <= lo or et <= lo:
+                    break
+                expo[(kind, code, w)] += min(et, hi) - lo
+                if et <= hi:
+                    if how in ("move", "cancel"):
+                        cnt[(kind, code, w, how)] += 1
+                        if how == "move" and kind == "move":
+                            hits.append((code, w, oid))
+                    break
+    cells = []
+    nd = len(MOVE_DIST)
+    share_extra = {}
+    for toward in (1, 0):
+        for b, (dlo, dhi) in enumerate(MOVE_DIST):
+            code = toward * nd + b
+            for w, (wlo, whi) in enumerate(MOVE_WINDOWS):
+                e = expo[("move", code, w)]
+                be = expo[("placebo", b, w)]
+                c = {"side": "toward" if toward else "away", "dlo": dlo, "dhi": dhi, "wlo": wlo, "whi": whi, "orders": cohort[("move", code)], "exposure": e}
+                for how in ("move", "cancel"):
+                    n = cnt[("move", code, w, how)]
+                    bn = cnt[("placebo", b, w, how)]
+                    rate = n / e if e else None
+                    base = bn / be if be else None
+                    extra = max(0.0, rate - base) if rate is not None and base is not None else 0.0
+                    c[how] = {"count": n, "rate": rate, "base_count": bn, "base_rate": base, "extra_rate": extra, "p_extra": 1 - math.exp(-extra * (whi - wlo))}
+                share_extra[(code, w)] = c["move"]["extra_rate"] / c["move"]["rate"] if c["move"]["rate"] else 0.0
+                cells.append(c)
+    place = {"toward": Counter(), "away": Counter()}
+    for code, w, oid in hits:
+        d = dest_of.get(oid)
+        if d is not None and share_extra[(code, w)] > 0:
+            place["toward" if code // nd else "away"][d] += share_extra[(code, w)]
+    return cells, {k: sorted(v.items()) for k, v in place.items()}
+
+
+def clean(path, origin, end, window):
+    """Stage 1 and 2 of v8: replace pairs (replace_pairs) become moves of one order, every message gets exactly one
+    category (genuine new order, move, partial cancel, final cancel, execution, other), and the cleaned stream is measured:
+    genuine new orders, order segments (from placement or the last move to the next move, final cancel or execution), the
+    placement of moved orders, and the reaction to mid moves."""
+    rows = read_rows(path)
+    pair = replace_pairs(rows, window)
+    moved = set(pair.values())
+    start = origin + WARMUP
+    types = Counter(r[1] for r in rows)
+    cat = Counter()
+    for seq, r in enumerate(rows):
+        if r[1] == 1:
+            cat["move add" if seq in pair else "genuine"] += 1
+        elif r[1] == 3:
+            cat["move delete" if seq in moved else "final"] += 1
+        elif r[1] == 2:
+            cat["partial"] += 1
+        elif r[1] in (4, 5):
+            cat["execution"] += 1
+        else:
+            cat["other"] += 1
+    budget = {"seconds": end - origin, "messages": len(rows), "raw_new": types[1], "raw_delete": types[3], "genuine": cat["genuine"],
+              "moves": len(pair), "final": cat["final"], "partial": cat["partial"], "execution": cat["execution"], "other": cat["other"],
+              "move_add": cat["move add"], "move_delete": cat["move delete"]}
+    budget["ok"] = (len(moved) == len(pair) and cat["move add"] == len(pair) and cat["move delete"] == len(pair)
+                    and cat["genuine"] + len(pair) == types[1] and cat["final"] + len(pair) == types[3]
+                    and sum(cat.values()) == len(rows) and cat["partial"] == types[2] and cat["execution"] == types[4] + types[5])
+    exec_times = {r[0] for r in rows if r[1] in (4, 5)}
+    book = Book()
+    orders = {}
+    flow = Flow(start, end, exec_times)
+    st = book.state()
+    last_t = origin
+    new_sizes = []
+    place = Counter()
+    segs = []
+    move_from = {}
+    dests = []
+    dest_of = {}
+    root = {}
+    nmoves = {}
+    delays = []
+    ends = {}
+    snaps = []
+    grid_t = start
+    adds = Counter()
+    for seq, (t, etype, oid, size, ticks, direction) in enumerate(rows):
+        flow.hold(last_t, t, st)
+        while grid_t < t and grid_t < end:
+            if flow.quiet(grid_t, st):
+                snaps.append((grid_t, None, *snapshot(orders, st, None)))
+            grid_t += PLACEBO_STEP
+        last_t = t
+        if etype not in (1, 2, 3, 4):
+            continue
+        if etype == 1:
+            same = st[0] if direction == 1 else st[1]
+            d = None if same is None else ((same - ticks) if direction == 1 else (ticks - same))
+            sname = flow.spread_state(st)
+            if seq in pair:
+                ds = pair[seq]
+                delays.append(t - rows[ds][0])
+                old = rows[ds][2]
+                r0 = root.get(old, old)
+                root[oid] = r0
+                nmoves[r0] = nmoves.get(r0, 0) + 1
+                info = move_from.pop(ds, None)
+                if info is not None:
+                    dests.append((info[0], info[1], d, ticks == info[2]))
+                dest_of[old] = d
+                if t >= start:
+                    adds[(sname, "move")] += 1
+            else:
+                root[oid] = oid
+                nmoves[oid] = 0
+                new_sizes.append(size)
+                flow.new_order(t, t, direction, ticks, st)
+                if t >= start:
+                    adds[(sname, "genuine")] += 1
+                    if d is not None:
+                        place[d] += 1
+            orders[oid] = [size, ticks, direction, t, d, sname]
+            book.add(direction, ticks, size)
+        else:
+            if oid not in orders:
+                continue
+            o = orders[oid]
+            if etype == 3 and seq in moved:
+                same = st[0] if o[2] == 1 else st[1]
+                move_from[seq] = ((same - o[1]) if o[2] == 1 else (o[1] - same), flow.spread_state(st), o[1])
+            cut = o[0] if etype == 3 else min(size, o[0])
+            o[0] -= cut
+            if o[0] <= 0:
+                book.remove(o[2], o[1], cut)
+                del orders[oid]
+                how = "exec" if etype == 4 else "move" if seq in moved else "cancel"
+                ends[oid] = (t, how)
+                segs.append((o[5], o[4], how, t - o[3]))
+            else:
+                book.reduce(o[2], o[1], cut)
+        prev = st
+        st = book.state()
+        up = flow.transition(t, etype, prev, st)
+        if up is not None:
+            snaps.append((t, up, *snapshot(orders, st, up)))
+    flow.hold(last_t, end, st)
+    react, react_place = follow_kinds(snaps, flow.move_times, ends, dest_of)
+    fl = flow.summary([])
+    seg_cells = merged_cells([(s, d, (k, x)) for s, d, k, x in segs if k in ("move", "cancel")], lambda v: len(v) >= MIN_LIFE_CELL)
+    move_cells = merged_cells([(s, d, x) for d, s, x, _ in dests if x is not None], lambda v: len(v) >= MIN_LIFE_CELL)
+    return {"window": window, "budget": budget, "delays": delays, "dests": dests, "nmoves": list(nmoves.values()), "adds": adds,
+            "new_sizes": new_sizes, "placement": sorted((d, c) for d, c in place.items() if PLACE_MIN <= d <= PLACE_MAX),
+            "place_counts": place, "flow": fl, "segments": segs, "seg_cells": seg_cells, "move_cells": move_cells,
+            "react": react, "react_place": react_place, "moves_count": len(flow.move_times)}
+
+
 def life_pairs(lives):
     c = Counter(math.floor(math.log10(x) * LIFE_BINS_PER_DECADE) if x > 0 else None for x in lives)
     pairs = []
@@ -1013,6 +1259,183 @@ def params_text(r, raw, v7=False):
     return "\n".join(lines) + "\n"
 
 
+def params_text_v8(r, raw, c):
+    """Simulator input for v8: genuine new orders, order segments that end in a move or a final cancel, moves, and
+    extra moves and final cancels after mid moves, all measured on the cleaned stream (clean()); aggressive orders as in
+    v6 plus v7's first-piece sizes by queue."""
+    window = r["window_seconds"]
+    lines = [
+        f"new_rate {c['budget']['genuine'] / window:.6f}",
+        f"aggressive_rate {len(raw['aggressor']) / window:.6f}",
+        hist_line("placement", c["placement"]),
+        hist_line("new_size", sorted(Counter(c["new_sizes"]).items())),
+        hist_line("aggressive_size", sorted(Counter(raw["aggressor"]).items())),
+        hist_line("cancel_life", life_pairs([x for _, _, k, x in c["segments"] if k == "cancel"])),
+    ]
+    wide = c["flow"]["wide"]
+    total = wide["emptied"]["orders"] + wide["other"]["orders"]
+    if total and wide["emptied"]["placement"] and wide["other"]["placement"]:
+        lines.append(f"wide_emptied_share {wide['emptied']['orders'] / total:.6f}")
+        lines.append(hist_line("placement_wide_emptied", wide["emptied"]["placement"]))
+        lines.append(hist_line("placement_wide_other", wide["other"]["placement"]))
+    for x in c["flow"]["spread"]:
+        if x["rate"] is not None and x["placement"]:
+            lines.append(f"new_rate_spread {x['lo']} {x['hi']} {x['rate']:.6f}")
+            lines.append(hist_line(f"placement_spread {x['lo']} {x['hi']}", x["placement"]))
+    for q in raw["flow"]["queue"]:
+        if q["rate"] is not None and q["sizes"]:
+            lines.append(f"aggressive_rate_queue {q['lo']} {q['hi']} {q['rate']:.6f}")
+            lines.append(hist_line(f"aggressive_size_queue {q['lo']} {q['hi']}", sorted(Counter(q["sizes"]).items())))
+    b = raw["bursts"]
+    if b["lengths"] and b["later"]:
+        lines.append(f"burst_rate {b['rate']:.6f}")
+        for q in b["queue"]:
+            if q["rate"] is not None:
+                lines.append(f"burst_rate_queue {q['lo']} {q['hi']} {q['rate']:.6f}")
+        lines.append(hist_line("burst_length", sorted(Counter(b["lengths"]).items())))
+        lines.append(hist_line("burst_gap", life_pairs(b["gaps"])))
+        lines.append(hist_line("burst_size_first", sorted(Counter(b["first"]).items())))
+        lines.append(hist_line("burst_size_later", sorted(Counter(b["later"]).items())))
+        for q, v in zip(b["queue"], b["first_by_queue"]):
+            if v:
+                lines.append(hist_line(f"burst_size_first_queue {q['lo']} {q['hi']}", sorted(Counter(v).items())))
+    for _, slo, shi, lo, hi, v in c["seg_cells"]:
+        mv = [x for k, x in v if k == "move"]
+        cn = [x for k, x in v if k == "cancel"]
+        if mv or cn:
+            lines.append(f"segment_move_prob {slo} {shi} {lo} {hi} {len(mv) / (len(mv) + len(cn)):.6f}")
+            if mv:
+                lines.append(hist_line(f"segment_life move {slo} {shi} {lo} {hi}", life_pairs(mv)))
+            if cn:
+                lines.append(hist_line(f"segment_life cancel {slo} {shi} {lo} {hi}", life_pairs(cn)))
+    for _, slo, shi, lo, hi, v in c["move_cells"]:
+        if v:
+            lines.append(hist_line(f"move_place {slo} {shi} {lo} {hi}", sorted(Counter(v).items())))
+    for x in c["react"]:
+        lines.append(f"react {x['side']} {x['dlo']} {x['dhi']} {x['wlo']:g} {x['whi']:g} {x['move']['extra_rate']:.6g} {x['cancel']['extra_rate']:.6g}")
+    for side in ("toward", "away"):
+        if c["react_place"][side]:
+            lines.append(hist_line(f"react_place {side}", [(d, f"{v:.4f}") for d, v in c["react_place"][side]]))
+    return "\n".join(lines) + "\n"
+
+
+def bucket_shares(values, edges):
+    n = len(values)
+    out = []
+    for lo, hi in edges:
+        k = sum(1 for x in values if x is not None and lo <= x <= hi)
+        out.append(k / n if n else None)
+    return out
+
+
+def print_clean(ticker, r, raw, c):
+    """Stage 1 and 2 report of one stock. Returns False if the flow budget does not add up."""
+    bd = c["budget"]
+    sec = bd["seconds"]
+    print(f"  {ticker}: pairing window {c['window'] * 1000:g} ms (v7 windows from the first in which the random baseline explains at most"
+          f" {PAIR_FALSE_MAX:.0%} of the matches, in both groups of cancels)")
+    print(f"    raw new orders/s   {bd['raw_new'] / sec:8.3f} = genuine new {bd['genuine'] / sec:8.3f} + moves {bd['moves'] / sec:8.3f}"
+          f"   ({bd['raw_new']} = {bd['genuine']} + {bd['moves']})")
+    print(f"    raw full deletes/s {bd['raw_delete'] / sec:8.3f} = final cancels {bd['final'] / sec:6.3f} + moves {bd['moves'] / sec:8.3f}"
+          f"   ({bd['raw_delete']} = {bd['final']} + {bd['moves']})")
+    print(f"    every message in one category: {bd['messages']} = genuine {bd['genuine']} + 2 x moves {bd['moves']} + final cancels {bd['final']}"
+          f" + partial cancels {bd['partial']} + executions (4, 5) {bd['execution']} + other {bd['other']}")
+    print(f"    budget {'adds up exactly' if bd['ok'] else 'DOES NOT ADD UP'}")
+    if not bd["ok"]:
+        return False
+    dl = c["delays"]
+    print(f"    {bd['moves']} replace pairs: {pc(share(bd['moves'], bd['raw_new']))} of raw new orders, {pc(share(bd['moves'], bd['raw_delete']))} of raw full deletes;"
+          f" delay median {secs(rank(sorted(dl), 0.5))}, p90 {secs(rank(sorted(dl), 0.9))}")
+    print("      delay: " + "; ".join(f"{nm} {pc(share(sum(1 for x in dl if (x == 0 if hi == 0 else lo < x <= hi)), len(dl)))}" for nm, lo, hi in PAIR_DELAYS))
+    dests = c["dests"]
+    dn = [x for _, _, x, _ in dests]
+    names = [nm for nm, _, _ in PLACE_BUCKETS]
+    edges = [(lo, hi) for _, lo, hi in PLACE_BUCKETS]
+    print(f"      where moved orders go (ticks from the own-side best at the add; {len(dests)} moves of orders known from their placement):"
+          f" same price {pc(share(sum(1 for *_, s in dests if s), len(dests)))}; "
+          + ", ".join(f"{nm} {pc(v)}" for nm, v in zip(names, bucket_shares(dn, edges))) + f", own side empty {pc(share(dn.count(None), len(dn)))}")
+    for nm, lo, hi in PLACE_BUCKETS[1:]:
+        sub = [(x, s) for d, _, x, s in dests if lo <= d <= hi]
+        if sub:
+            print(f"        from {nm:10s} n={len(sub):6d}: same price {pc(share(sum(1 for _, s in sub if s), len(sub)))}; "
+                  + ", ".join(f"{n2} {pc(v)}" for n2, v in zip(names, bucket_shares([x for x, _ in sub], edges))))
+    nm_ = c["nmoves"]
+    once = sum(1 for k in nm_ if k >= 1)
+    print(f"      moves per order (genuine orders and orders resting at the start): {len(nm_)} orders, {once} moved at least once, "
+          f"{sum(1 for k in nm_ if k >= 2)} more than once ({pc(share(sum(1 for k in nm_ if k >= 2), once))} of those that moved), longest {max(nm_)} moves; "
+          + ", ".join(f"{lo}" + ("+" if hi is None else "" if lo == hi else f"-{hi}") + f": {sum(1 for k in nm_ if k >= lo and (hi is None or k <= hi))}"
+                      for lo, hi in CHAIN_BUCKETS))
+    wide_moves = c["adds"][(SPREAD_STATES[1][0], "move")]
+    wide_all = wide_moves + c["adds"][(SPREAD_STATES[1][0], "genuine")]
+    print(f"      after the warm-up, {pc(share(wide_moves, wide_all))} of the raw new orders that arrive while the spread is 2+ ticks are moves"
+          f" (the add of a move sees the book after its delete)")
+    return True
+
+
+def print_old_new(ticker, r, raw, c):
+    print(f"  {ticker}: v6 (all messages) vs v8 (cleaned stream)")
+    win = r["window_seconds"]
+    old_sp = {x["name"]: x for x in raw["flow"]["spread"]}
+    new_sp = {x["name"]: x for x in c["flow"]["spread"]}
+    rows = [("new orders per s (hour)", f"{r['events']['new_limit']['count'] / win:.3f}", f"{c['budget']['genuine'] / win:.3f}")]
+    for name, _, _ in SPREAD_STATES:
+        rows.append((f"new orders per s, {name}", fmt_num(old_sp[name]["rate"], 3), fmt_num(new_sp[name]["rate"], 3)))
+    op = r["placement"]
+    pcnt = c["place_counts"]
+    known = sum(pcnt.values())
+    rows.append(("placement improve / join / behind", f"{pc(op['share_improve'])} / {pc(op['share_join'])} / {pc(op['share_behind'])}",
+                 f"{pc(share(sum(v for d, v in pcnt.items() if d < 0), known))} / {pc(share(pcnt[0], known))} / {pc(share(sum(v for d, v in pcnt.items() if d > 0), known))}"))
+    def wide_share(fl):
+        w = fl["wide"]
+        return pc(share(w["emptied"]["orders"], w["emptied"]["orders"] + w["other"]["orders"]))
+
+    rows.append(("wide spread: share on the emptied side", wide_share(raw["flow"]), wide_share(c["flow"])))
+    so = sorted(raw["new_sizes"])
+    sn = sorted(c["new_sizes"])
+    rows.append(("new size mean / median", f"{sum(so) / len(so):.0f} / {rank(so, 0.5)}", f"{sum(sn) / len(sn):.0f} / {rank(sn, 0.5)}"))
+    lv = sorted(raw["lives"])
+    fc = sorted(x for _, _, k, x in c["segments"] if k == "cancel")
+    mv = sorted(x for _, _, k, x in c["segments"] if k == "move")
+    rows.append(("cancels per s (v6: types 2+3; v8: final + partial)",f"{r['events']['cancel']['count'] / win:.3f}", f"{(c['budget']['final'] + c['budget']['partial']) / win:.3f}"))
+    rows.append(("time to cancel median (v6: order life)", secs(rank(lv, 0.5)), secs(rank(fc, 0.5))))
+    rows.append(("time to move median", "-", secs(rank(mv, 0.5))))
+    ex = sum(1 for _, _, k, _ in c["segments"] if k == "exec")
+    rows.append(("segments ending in move / final cancel / execution", "-", f"{len(mv)} / {len(fc)} / {ex}"))
+    rows.append(("price moves in the hour (after warm-up)", str(raw["flow"]["moves"]["count"]), str(c["moves_count"])))
+    wd = max(len(a) for a, _, _ in rows)
+    print(f"    {'':{wd}s} {'v6':>22s} {'v8':>22s}")
+    for a, b, d in rows:
+        print(f"    {a:{wd}s} {b:>22s} {d:>22s}")
+    print("    lifetimes (v6: cancelled orders by spread at arrival and placement) vs segments (v8: by spread and placement at segment start):")
+    for sname, _, _, lo, hi, v in life_cells(raw):
+        print(f"      v6 {sname:10s} {place_label(lo, hi):10s} n={len(v):6d}  life median {secs(rank(v, 0.5)):>9s}")
+    for sname, _, _, lo, hi, v in c["seg_cells"]:
+        m = sorted(x for k, x in v if k == "move")
+        n = sorted(x for k, x in v if k == "cancel")
+        print(f"      v8 {sname:10s} {place_label(lo, hi):10s} n={len(v):6d}  P(move) {pc(share(len(m), len(v)))}  time to move median {secs(rank(m, 0.5)):>9s}"
+              f"  time to cancel median {secs(rank(n, 0.5)):>9s}")
+    print("    where moves go (v8), by spread and distance from the own best at the move: top placements after the move")
+    for sname, _, _, lo, hi, v in c["move_cells"]:
+        cnt = Counter(v)
+        print(f"      {sname:10s} from {place_label(lo, hi):10s} n={len(v):6d}: " + ", ".join(f"{d:+d}: {pc(k / len(v))}" for d, k in cnt.most_common(4)))
+    print("    extra reaction within 1 s after a mid move (P over the three windows 0-10 ms, 10-100 ms, 100 ms-1 s; v6: all full deletes counted as cancels):")
+    print(f"      {'side':6s} {'dist':>5s} {'v6 P(extra cancel)':>19s} {'v8 P(extra move)':>17s} {'v8 P(extra final cancel)':>25s}")
+    for side in ("toward", "away"):
+        for dlo, dhi in MOVE_DIST:
+            o = [x for x in raw["follow"] if x["side"] == side and x["dlo"] == dlo]
+            n = [x for x in c["react"] if x["side"] == side and x["dlo"] == dlo]
+            po = 1 - math.exp(-sum(x["extra_rate"] * (x["whi"] - x["wlo"]) for x in o))
+            pm = 1 - math.exp(-sum(x["move"]["extra_rate"] * (x["whi"] - x["wlo"]) for x in n))
+            pcn = 1 - math.exp(-sum(x["cancel"]["extra_rate"] * (x["whi"] - x["wlo"]) for x in n))
+            dist = f"{dlo}+" if dhi >= 1000000 else (str(dlo) if dlo == dhi else f"{dlo}-{dhi}")
+            print(f"      {side:6s} {dist:>5s} {pc(po):>19s} {pc(pm):>17s} {pc(pcn):>25s}")
+    for side in ("toward", "away"):
+        pl = c["react_place"][side]
+        tot = sum(v for _, v in pl)
+        print(f"    where post-move extra moves go, {side}: " + (", ".join(f"{d:+d}: {pc(v / tot)}" for d, v in sorted(pl, key=lambda kv: -kv[1])[:5]) if tot else "-"))
+    print("    kept from v6: aggressive orders as sliced parent orders (burst lines); from v7: first-piece size by queue")
+
+
 def fmt_num(v, nd=2):
     if v is None:
         return "-"
@@ -1044,9 +1467,13 @@ def main():
     res = []
     by_place = []
     flows = []
+    cleaned = []
     for path in files:
         print(f"{path.name} ...", flush=True)
         raw, r = calibrate(path)
+        m = NAME.match(path.name)
+        c = clean(path, int(m.group(3)) / 1000, int(m.group(4)) / 1000, pair_window(r["replacement"]))
+        cleaned.append((r["ticker"], r, raw, c))
         by_place.append((r["ticker"], place_lives(raw), life_cells(raw)))
         flows.append((r["ticker"], raw["flow"], raw["follow"]))
         out = OUT_DIR / f"{r['ticker']}.json"
@@ -1058,7 +1485,21 @@ def main():
         par = OUT_DIR / f"{r['ticker']}_v7.params"
         par.write_text(params_text(r, raw, v7=True))
         print(f"  wrote {par.relative_to(ROOT)} (v7)")
+        par = OUT_DIR / f"{r['ticker']}_v8.params"
+        par.write_text(params_text_v8(r, raw, c))
+        print(f"  wrote {par.relative_to(ROOT)} (v8)")
         res.append(r)
+    print()
+    print("Stage 1 (v8): replace pairs. A full delete followed by a new order on the same side with the same size within the pairing window"
+          " is one move of one order:")
+    for ticker, r, raw, c in cleaned:
+        if not print_clean(ticker, r, raw, c):
+            print("Stopped: the flow budget does not add up.")
+            sys.exit(1)
+    print()
+    print("Stage 2 (v8): recalibrated on the cleaned stream (written to the _v8.params files):")
+    for ticker, r, raw, c in cleaned:
+        print_old_new(ticker, r, raw, c)
     print()
 
     rows = []

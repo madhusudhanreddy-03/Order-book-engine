@@ -3,10 +3,10 @@
 and check the market maker's accounting.
 
 Python 3 standard library only. Build first with CMake (see README.md).
-Runs build/sim, seed 1, for 600 simulated seconds, eight times: with
-tests/sim_MSFT_v4.params, tests/sim_MSFT_v5.params, tests/sim_MSFT_v6.params
-and tests/sim_MSFT_v7.params, each without and with the market maker
-(different market maker settings in the runs). For
+Runs build/sim, seed 1, for 600 simulated seconds, ten times: with
+tests/sim_MSFT_v4.params, tests/sim_MSFT_v5.params, tests/sim_MSFT_v6.params,
+tests/sim_MSFT_v7.params and tests/sim_MSFT_v8.params, each without and with
+the market maker (different market maker settings in the runs). For
 every run it feeds <prefix>_orders.txt to build/ob and build/brute and
 compares their TRADE lines, in order, with <prefix>_trades.txt (the trades the
 simulator got from the OrderBook class). Messages only the engines print
@@ -28,7 +28,8 @@ Exits with 1 on any difference, or if a program exits non-zero or crashes
 
 tests/sim_MSFT_vN.params is a tracked copy of data/calib/MSFT_vN.params
 (v4: v5 without the move_cancel lines; v6: v5 plus the burst lines; v7: v6
-plus first-piece sizes by queue and the re-placement lines; v6 is the main
+plus first-piece sizes by queue and the re-placement lines; v8: order moves,
+whose MODIFY lines the engines must also reproduce; v6 is the main
 version and data/calib/MSFT.params is a copy of it), because data/ is git-ignored and the LOBSTER files
 are not in the repository. Outputs go in data/sim/ (git-ignored).
 """
@@ -55,10 +56,12 @@ RUNS = [
     ("v5", "sim_MSFT_v5.params", []),
     ("v6", "sim_MSFT_v6.params", []),
     ("v7", "sim_MSFT_v7.params", []),
+    ("v8", "sim_MSFT_v8.params", []),
     ("v4_mm_patient", "sim_MSFT_v4.params", MM_PATIENT),
     ("v5_mm_eager", "sim_MSFT_v5.params", MM_EAGER),
     ("v6_mm_eager", "sim_MSFT_v6.params", MM_EAGER),
     ("v7_mm_patient", "sim_MSFT_v7.params", MM_PATIENT),
+    ("v8_mm_patient", "sim_MSFT_v8.params", MM_PATIENT),
 ]
 MM_OFF = ["mm=0", "offset=2", "size=50", "skew=1", "limit=10", "policy=patient", "tol=3", "latency=7"]
 OUTPUTS = ["_orders.txt", "_trades.txt", "_message.csv"]

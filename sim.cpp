@@ -38,6 +38,24 @@ struct ReplaceWindow{
     double prob=-1;
     Hist delay;
 };
+struct SegCell{
+    long long spread_lo;
+    long long spread_hi;
+    long long lo;
+    long long hi;
+    double move_prob=-1;
+    Hist move_life;
+    Hist cancel_life;
+};
+struct React{
+    bool toward;
+    long long lo;
+    long long hi;
+    double wlo;
+    double whi;
+    double rate_move;
+    double rate_cancel;
+};
 struct RateBucket{
     long long lo;
     long long hi;
@@ -69,6 +87,10 @@ struct Params{
     double replace_after_move=-1;
     vector<ReplaceWindow>replace_win[2];
     Hist replace_place[2];
+    vector<SegCell>seg_cells;
+    vector<LifeCell>move_place;
+    vector<React>react;
+    Hist react_place[2];
 };
 struct MMConfig{
     bool on=false;
@@ -242,18 +264,80 @@ bool read_life_bucket(istream &in,Params &p){
     p.life_by_place.push_back(b);
     return true;
 }
-bool read_life_cell(istream &in,Params &p){
+bool read_life_cell(istream &in,vector<LifeCell>&cells,double min_value){
     LifeCell c;
-    if(!(in>>c.spread_lo>>c.spread_hi>>c.lo>>c.hi) or c.spread_lo>c.spread_hi or c.lo>c.hi or !read_hist(in,c.life,0)){
+    if(!(in>>c.spread_lo>>c.spread_hi>>c.lo>>c.hi) or c.spread_lo>c.spread_hi or c.lo>c.hi or !read_hist(in,c.life,min_value)){
         return false;
     }
-    for(auto &x:p.life_cells){
+    for(auto &x:cells){
         if(c.spread_lo<=x.spread_hi and x.spread_lo<=c.spread_hi and c.lo<=x.hi and x.lo<=c.hi){
             return false;
         }
     }
-    p.life_cells.push_back(c);
+    cells.push_back(c);
     return true;
+}
+SegCell *find_seg_cell(istream &in,vector<SegCell>&v){
+    SegCell c;
+    if(!(in>>c.spread_lo>>c.spread_hi>>c.lo>>c.hi) or c.spread_lo>c.spread_hi or c.lo>c.hi){
+        return nullptr;
+    }
+    for(auto &x:v){
+        if(x.spread_lo==c.spread_lo and x.spread_hi==c.spread_hi and x.lo==c.lo and x.hi==c.hi){
+            return &x;
+        }
+        if(c.spread_lo<=x.spread_hi and x.spread_lo<=c.spread_hi and c.lo<=x.hi and x.lo<=c.hi){
+            return nullptr;
+        }
+    }
+    v.push_back(c);
+    return &v.back();
+}
+bool read_seg_prob(istream &in,Params &p){
+    SegCell *c=find_seg_cell(in,p.seg_cells);
+    if(c==nullptr or c->move_prob>=0){
+        return false;
+    }
+    return (bool)(in>>c->move_prob) and c->move_prob>=0 and c->move_prob<=1;
+}
+bool read_seg_life(istream &in,Params &p){
+    string kind;
+    if(!(in>>kind) or (kind!="move" and kind!="cancel")){
+        return false;
+    }
+    SegCell *c=find_seg_cell(in,p.seg_cells);
+    if(c==nullptr){
+        return false;
+    }
+    return read_hist(in,kind=="move"?c->move_life:c->cancel_life,0);
+}
+bool read_react(istream &in,Params &p){
+    string side;
+    React r;
+    if(!(in>>side>>r.lo>>r.hi>>r.wlo>>r.whi>>r.rate_move>>r.rate_cancel)){
+        return false;
+    }
+    if((side!="toward" and side!="away") or r.lo>r.hi or !(r.wlo>=0) or !(r.whi>r.wlo) or !isfinite(r.whi)){
+        return false;
+    }
+    if(!(r.rate_move>=0) or !isfinite(r.rate_move) or !(r.rate_cancel>=0) or !isfinite(r.rate_cancel)){
+        return false;
+    }
+    r.toward=side=="toward";
+    for(auto &x:p.react){
+        if(x.toward==r.toward and r.lo<=x.hi and x.lo<=r.hi and r.wlo<x.whi and x.wlo<r.whi){
+            return false;
+        }
+    }
+    p.react.push_back(r);
+    return true;
+}
+bool read_react_place(istream &in,Params &p){
+    string side;
+    if(!(in>>side) or (side!="toward" and side!="away")){
+        return false;
+    }
+    return read_hist(in,p.react_place[side=="toward"?1:0],-max_ticks);
 }
 bool read_move_cancel(istream &in,Params &p){
     string side;
@@ -291,6 +375,22 @@ const Hist &life_hist(const Params &p,long long spread,long long d){
         }
     }
     return p.cancel_life;
+}
+const SegCell *seg_cell(const Params &p,long long spread,long long d){
+    for(auto &c:p.seg_cells){
+        if(spread>=c.spread_lo and spread<=c.spread_hi and d>=c.lo and d<=c.hi){
+            return &c;
+        }
+    }
+    return nullptr;
+}
+const Hist &move_hist(const Params &p,long long spread,long long d){
+    for(auto &c:p.move_place){
+        if(spread>=c.spread_lo and spread<=c.spread_hi and d>=c.lo and d<=c.hi){
+            return c.life;
+        }
+    }
+    return p.placement;
 }
 RateBucket *find_bucket(istream &in,vector<RateBucket>&v){
     long long lo=0;
@@ -408,7 +508,7 @@ Params read_params(const string &path){
             ok=read_life_bucket(in,p);
         }
         else if(name=="cancel_life_cell"){
-            ok=read_life_cell(in,p);
+            ok=read_life_cell(in,p.life_cells,0);
         }
         else if(name=="wide_emptied_share"){
             ok=read_share(in,p.wide_emptied_share);
@@ -470,6 +570,21 @@ Params read_params(const string &path){
         else if(name=="replace_place"){
             ok=read_replace_place(in,p);
         }
+        else if(name=="segment_move_prob"){
+            ok=read_seg_prob(in,p);
+        }
+        else if(name=="segment_life"){
+            ok=read_seg_life(in,p);
+        }
+        else if(name=="move_place"){
+            ok=read_life_cell(in,p.move_place,-max_ticks);
+        }
+        else if(name=="react"){
+            ok=read_react(in,p);
+        }
+        else if(name=="react_place"){
+            ok=read_react_place(in,p);
+        }
         else{
             fail("unknown parameter '"+name+"' in "+path);
         }
@@ -517,6 +632,31 @@ Params read_params(const string &path){
                 return a.wlo<b.wlo;
             });
         }
+    }
+    bool v8=!p.seg_cells.empty();
+    if(!v8 and (!p.move_place.empty() or !p.react.empty() or !p.react_place[0].value.empty() or !p.react_place[1].value.empty())){
+        fail("move_place, react and react_place need the segment lines in "+path);
+    }
+    if(v8){
+        if(replace_any or !p.move_cancel.empty()){
+            fail("segment lines cannot be combined with move_cancel or re-placement lines in "+path);
+        }
+        if(p.move_place.empty()){
+            fail("segment lines need move_place in "+path);
+        }
+        for(auto &c:p.seg_cells){
+            if(c.move_prob<0 or (c.move_prob>0 and c.move_life.value.empty()) or (c.move_prob<1 and c.cancel_life.value.empty())){
+                fail("segment cell "+to_string(c.spread_lo)+" "+to_string(c.spread_hi)+" "+to_string(c.lo)+" "+to_string(c.hi)+" needs segment_move_prob and the segment_life lines of the kinds it can draw in "+path);
+            }
+        }
+        for(auto &r:p.react){
+            if(r.rate_move>0 and p.react_place[r.toward?1:0].value.empty()){
+                fail(string("react ")+(r.toward?"toward":"away")+" has extra moves but no react_place in "+path);
+            }
+        }
+        sort(p.react.begin(),p.react.end(),[](const React &a,const React &b){
+            return make_tuple(a.toward,a.lo,a.wlo)<make_tuple(b.toward,b.lo,b.wlo);
+        });
     }
     sort(p.move_cancel.begin(),p.move_cancel.end(),[](const MoveCancel &a,const MoveCancel &b){
         return make_tuple(a.toward,a.lo,a.wlo)<make_tuple(b.toward,b.lo,b.wlo);
@@ -585,8 +725,10 @@ int main(int argc,char**argv){
         fail("cannot create output files with prefix "+prefix);
     }
     messages<<fixed<<setprecision(9);
+    vector<long long>msg_id(capacity+1,0);
+    long long next_msg=(long long)capacity+1;
     auto message=[&](double stamp,int type,int id,int size,long long price,bool buy){
-        messages<<stamp<<','<<type<<','<<id<<','<<size<<','<<price*100<<','<<(buy?1:-1)<<'\n';
+        messages<<stamp<<','<<type<<','<<(msg_id[id]!=0?msg_id[id]:id)<<','<<size<<','<<price*100<<','<<(buy?1:-1)<<'\n';
     };
     priority_queue<pair<double,int>,vector<pair<double,int>>,greater<pair<double,int>>>cancels;
     double next_new=INFINITY;
@@ -662,7 +804,14 @@ int main(int argc,char**argv){
         live.pop_back();
         live_pos[id]=-1;
     };
-    priority_queue<tuple<double,int,long long>,vector<tuple<double,int,long long>>,greater<tuple<double,int,long long>>>extra;
+    priority_queue<tuple<double,int,long long,int,long long>,vector<tuple<double,int,long long,int,long long>>,greater<tuple<double,int,long long,int,long long>>>extra;
+    bool v8=!p.seg_cells.empty();
+    vector<long long>serial(capacity+1,0);
+    priority_queue<tuple<double,int,long long,int>,vector<tuple<double,int,long long,int>>,greater<tuple<double,int,long long,int>>>segs;
+    long long seg_moves=0;
+    long long seg_cancels=0;
+    long long react_moves=0;
+    long long moves_to_best=0;
     long long last_mid=-1;
     double last_move_t=-INFINITY;
     long long moves=0;
@@ -680,7 +829,7 @@ int main(int argc,char**argv){
             moves++;
             last_move_t=now;
             bool up=m>last_mid;
-            for(int i=0;i<(int)live.size() and !p.move_cancel.empty();i++){
+            for(int i=0;i<(int)live.size() and (!p.move_cancel.empty() or !p.react.empty());i++){
                 int id=live[i];
                 bool buy=order_buy[id];
                 bool toward=up?!buy:buy;
@@ -692,7 +841,20 @@ int main(int argc,char**argv){
                     }
                     double prob=1-exp(-c.rate*(c.whi-c.wlo));
                     if(uniform01()<prob){
-                        extra.push({now+c.wlo-log(1-uniform01()*prob)/c.rate,id,moves});
+                        extra.push({now+c.wlo-log(1-uniform01()*prob)/c.rate,id,moves,0,0LL});
+                        extra_scheduled++;
+                        break;
+                    }
+                }
+                for(auto &c:p.react){
+                    double rate=c.rate_move+c.rate_cancel;
+                    if(c.toward!=toward or d<c.lo or d>c.hi or rate<=0){
+                        continue;
+                    }
+                    double prob=1-exp(-rate*(c.whi-c.wlo));
+                    if(uniform01()<prob){
+                        int kind=uniform01()*rate<c.rate_move?(toward?2:1):0;
+                        extra.push({now+c.wlo-log(1-uniform01()*prob)/rate,id,moves,kind,serial[id]});
                         extra_scheduled++;
                         break;
                     }
@@ -1017,6 +1179,91 @@ int main(int argc,char**argv){
             pending.push_back(MMTrigger{t+latency,b,a});
         }
     };
+    auto schedule_segment=[&](double now,int id,long long spread,long long d){
+        const SegCell *c=seg_cell(p,spread,d);
+        bool move=false;
+        double life=0;
+        if(c==nullptr){
+            life=draw(p.cancel_life);
+        }
+        else{
+            move=uniform01()<c->move_prob;
+            life=draw(move?c->move_life:c->cancel_life);
+        }
+        if(now+life<end_time){
+            segs.push({now+life,id,serial[id],move?1:0});
+        }
+    };
+    auto do_move=[&](double t,int id,const Hist &h){
+        bool buy=order_buy[id];
+        long long old_price=order_price[id];
+        Side side=buy?Side::Buy:Side::Sell;
+        long long b0=ob.best_bid();
+        long long a0=ob.best_ask();
+        long long own=buy?b0:a0;
+        if(own==old_price and ob.orders_at(side,own)==1){
+            own=buy?ob.best_bid_below(own):ob.best_ask_above(own);
+        }
+        long long other=buy?a0:b0;
+        long long d=llround(draw(h));
+        long long ref=start_price;
+        long long price=0;
+        if(buy){
+            if(own!=OrderBook::none){
+                ref=own;
+            }
+            else if(other!=OrderBook::none){
+                ref=other-1;
+            }
+            price=max(1LL,min(max_ticks,ref-d));
+            if(other!=OrderBook::none and price>=other){
+                price=ref;
+                d=0;
+                moves_to_best++;
+            }
+        }
+        else{
+            if(own!=OrderBook::none){
+                ref=own;
+            }
+            else if(other!=OrderBook::none){
+                ref=other+1;
+            }
+            price=max(1LL,min(max_ticks,ref+d));
+            if(other!=OrderBook::none and price<=other){
+                price=ref;
+                d=0;
+                moves_to_best++;
+            }
+        }
+        long long spread=max_ticks;
+        if(own!=OrderBook::none and other!=OrderBook::none){
+            spread=max(1LL,buy?other-own:own-other);
+        }
+        int qty=remaining[id];
+        orders<<"MODIFY "<<id<<' '<<qty<<' '<<formatPrice(price)<<'\n';
+        size_t before=ob.trades().size();
+        if(ob.modify(id,qty,price)!=ModifyResult::ok or ob.trades().size()!=before){
+            fail("move of order #"+to_string(id)+" was rejected or traded");
+        }
+        bool record=t>=warmup;
+        double stamp=stamp_of(t);
+        if(record){
+            message(stamp,3,id,qty,old_price,buy);
+        }
+        msg_id[id]=next_msg;
+        next_msg++;
+        if(record){
+            message(stamp,1,id,qty,price,buy);
+        }
+        order_price[id]=price;
+        serial[id]++;
+        schedule_segment(t,id,spread,d);
+        mm_trigger(t);
+        track(b0,a0);
+        check_move(t);
+        redraw(t);
+    };
     while(true){
         double next_cancel=INFINITY;
         if(!cancels.empty()){
@@ -1037,7 +1284,14 @@ int main(int argc,char**argv){
         if(!replaces.empty()){
             next_replace=get<0>(replaces.top());
         }
-        double t=min(min(min(next_new,next_aggressive),min(next_cancel,next_extra)),min(next_piece,next_replace));
+        while(!segs.empty() and (remaining[get<1>(segs.top())]==0 or serial[get<1>(segs.top())]!=get<2>(segs.top()))){
+            segs.pop();
+        }
+        double next_seg=INFINITY;
+        if(!segs.empty()){
+            next_seg=get<0>(segs.top());
+        }
+        double t=min(min(min(next_new,next_aggressive),min(next_cancel,next_extra)),min(min(next_piece,next_replace),next_seg));
         if(!pending.empty() and pending.front().at<=t and pending.front().at<end_time){
             MMTrigger e=pending.front();
             pending.pop_front();
@@ -1053,19 +1307,43 @@ int main(int argc,char**argv){
         }
         bool record=t>=warmup;
         double stamp=open_time+(t-warmup);
-        if(t==next_cancel or t==next_extra){
+        if(t==next_cancel or t==next_extra or t==next_seg){
             int id=0;
             if(t==next_cancel){
                 id=cancels.top().second;
                 cancels.pop();
             }
-            else{
+            else if(t==next_extra){
                 id=get<1>(extra.top());
+                int kind=get<3>(extra.top());
+                long long ser=get<4>(extra.top());
                 extra.pop();
                 if(remaining[id]==0){
                     continue;
                 }
+                if(v8 and ser!=serial[id]){
+                    continue;
+                }
+                if(kind>0){
+                    react_moves++;
+                    do_move(t,id,p.react_place[kind==2?1:0]);
+                    continue;
+                }
                 extra_cancels++;
+            }
+            else{
+                id=get<1>(segs.top());
+                int kind=get<3>(segs.top());
+                segs.pop();
+                if(kind==1){
+                    seg_moves++;
+                    bool buy=order_buy[id];
+                    long long own=buy?ob.best_bid():ob.best_ask();
+                    long long d=buy?own-order_price[id]:order_price[id]-own;
+                    do_move(t,id,move_hist(p,current_spread(),d));
+                    continue;
+                }
+                seg_cancels++;
             }
             cancel_commands++;
             orders<<"CANCEL "<<id<<'\n';
@@ -1101,6 +1379,7 @@ int main(int argc,char**argv){
         long long bid=ob.best_bid();
         long long ask=ob.best_ask();
         long long spread_now=current_spread();
+        long long place_d=0;
         const Hist *place_hist=nullptr;
         bool buy=false;
         if(replace){
@@ -1197,7 +1476,10 @@ int main(int argc,char**argv){
             }
             limit_orders++;
             o.quantity=replace?replace_size:(int)llround(draw(p.new_size));
-            life=draw(life_hist(p,spread_now,d));
+            place_d=d;
+            if(!v8){
+                life=draw(life_hist(p,spread_now,d));
+            }
         }
         next_id++;
         orders<<(buy?"BUY ":"SELL ")<<o.quantity<<' '<<(market?string("MKT"):formatPrice(o.price))<<'\n';
@@ -1237,8 +1519,11 @@ int main(int argc,char**argv){
                 if(record){
                     message(stamp,1,o.id,remaining[o.id],o.price,buy);
                 }
+                if(v8){
+                    schedule_segment(t,o.id,spread_now,place_d);
+                }
             }
-            if(t+life<end_time){
+            if(!v8 and t+life<end_time){
                 cancels.push({t+life,o.id});
             }
         }
@@ -1260,6 +1545,9 @@ int main(int argc,char**argv){
     }
     if(replacing){
         cerr<<"sim: "<<replace_scheduled<<" re-placements scheduled after cancels near the best, "<<replace_placed<<" placed, "<<replaces.size()<<" still due at the end\n";
+    }
+    if(v8){
+        cerr<<"sim: "<<seg_moves<<" scheduled moves, "<<seg_cancels<<" scheduled final cancels, "<<react_moves<<" extra moves after mid moves, "<<moves_to_best<<" moves would have crossed and went to their own best\n";
     }
     cerr<<"sim: "<<moves<<" mid-price moves, "<<examined<<" resting orders examined ("<<setprecision(1)<<(moves?(double)examined/moves:0.0)<<" per move), "<<extra_scheduled<<" extra cancels scheduled, "<<extra_cancels<<" carried out\n";
     if(!mm.on){

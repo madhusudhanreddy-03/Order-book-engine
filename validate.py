@@ -7,7 +7,7 @@ simulated seconds, measures every <prefix>_message.csv and the real LOBSTER
 file in data/lobster/ with the same calibrate.py code, and prints each target statistic
 for the real data next to the simulated mean +- standard error across seeds.
 Every version can be selected by its file name: data/calib/MSFT_v4.params,
-MSFT_v5.params, MSFT_v6.params (= MSFT.params), MSFT_v7.params.
+MSFT_v5.params, MSFT_v6.params (= MSFT.params), MSFT_v7.params, MSFT_v8.params.
 Outputs go in data/sim/ (git-ignored). The table is also written to
 data/sim/validation_<TICKER>_<label>.txt, or without a label to
 data/sim/validation_<params file name>.txt.
@@ -35,6 +35,10 @@ OPEN = 34200.0
 
 def per_sec(r, n):
     return n / r["window_seconds"]
+
+
+def per_hour(r, n):
+    return n * 3600 / (r["window_seconds"] - calibrate.WARMUP)
 
 
 def mid_ratio(r):
@@ -78,7 +82,9 @@ TARGETS = [
     ("Price moves that reverse the previous move", pick("moves", "share_reversed"), "pct"),
     ("After a move: qty at new best, advancing side", pick("moves", "adv_qty_median"), "num"),
     ("After a move: qty at opposite best", pick("moves", "opp_qty_median"), "num"),
-]
+    ("Price moves per hour opened by an execution", lambda r: per_hour(r, r["gaps"]["execution"]["kept"]), "num"),
+    ("Price moves per hour opened by a cancel or move", lambda r: per_hour(r, r["gaps"]["cancel"]["kept"]), "num"),
+] + [(f"Best-quote changes per hour: {k}", lambda r, k=k: per_hour(r, r["quotes"][k]), "num") for k in calibrate.QUOTE_CAUSES]
 
 FLOW = [
     ("New limit orders per s", lambda r: per_sec(r, r["events"]["new_limit"]["count"]), "num"),
@@ -119,7 +125,7 @@ def run_sim(params, seed):
 
 
 def with_gaps(raw, r):
-    return {**r, "gaps": raw["flow"]["gaps"], "moves": raw["flow"]["moves"]}
+    return {**r, "gaps": raw["flow"]["gaps"], "moves": raw["flow"]["moves"], "quotes": raw["flow"]["quotes"]}
 
 
 def measure(args):
