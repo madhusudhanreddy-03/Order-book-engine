@@ -8,7 +8,8 @@ tests/sim_MSFT_v4.params, tests/sim_MSFT_v5.params, tests/sim_MSFT_v6.params,
 tests/sim_MSFT_v7.params and tests/sim_MSFT_v8.params, each without and with
 the market maker (different market maker settings in the runs), plus two v6
 runs with the 2012 Nasdaq fees (rebate=0.0029 take_fee=0.0030), the second
-also with the informed-flow stress test at its v6 1x level (informed.py). For
+also with the informed-flow stress test at its upper level f_max = 0.8
+(informed.py). For
 every run it feeds <prefix>_orders.txt to build/ob and build/brute and
 compares their TRADE lines, in order, with <prefix>_trades.txt (the trades the
 simulator got from the OrderBook class). Messages only the engines print
@@ -62,7 +63,7 @@ MM_EAGER = ["mm=1", "offset=0", "size=100", "skew=0.5", "limit=1000", "policy=ea
 MM_PATIENT = ["mm=1", "offset=0", "size=100", "skew=0.2", "limit=300", "policy=patient", "tol=1", "latency=50"]
 FEES = ["rebate=0.0029", "take_fee=0.0030"]
 SIGMA = "sigma=0.4004"  # real MSFT 10-second mid std 1.2663 / sqrt(10), see informed.py
-INFORMED_V6_1X = ["informed=1", SIGMA]  # stress test, not part of the validated simulator; v6 1x level from informed.py
+INFORMED_MAX = ["informed=0.8", SIGMA]  # stress test, not part of the validated simulator; its upper level f_max from informed.py
 ZERO = ["rebate=0", "take_fee=0", "informed=0", SIGMA]
 RUNS = [
     ("v4", "sim_MSFT_v4.params", []),
@@ -76,7 +77,7 @@ RUNS = [
     ("v7_mm_patient", "sim_MSFT_v7.params", MM_PATIENT),
     ("v8_mm_patient", "sim_MSFT_v8.params", MM_PATIENT),
     ("v6_mm_patient_fees", "sim_MSFT_v6.params", MM_PATIENT + FEES),
-    ("v6_mm_eager_fees_informed", "sim_MSFT_v6.params", MM_EAGER + FEES + INFORMED_V6_1X),
+    ("v6_mm_eager_fees_informed", "sim_MSFT_v6.params", MM_EAGER + FEES + INFORMED_MAX),
 ]
 MM_OFF = ["mm=0", "offset=2", "size=50", "skew=1", "limit=10", "policy=patient", "tol=3", "latency=7"] + FEES + ["informed=0", SIGMA]
 OUTPUTS = ["_orders.txt", "_trades.txt", "_message.csv"]

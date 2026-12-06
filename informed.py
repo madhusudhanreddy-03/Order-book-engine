@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""informed.py [--seeds N]: calibrate the informed-flow STRESS TEST (not part of the validated simulator).
+"""informed.py [--seeds N]: the upper bound and levels of the informed-flow STRESS TEST (not part of the validated simulator).
 
 The stress-test layer in build/sim (informed=<f> sigma=<s>) lets a fraction f of aggressive parent orders choose
 their side by the sign of (hidden true price - mid), where the true price is a random walk with sigma ticks per
@@ -7,14 +7,18 @@ square root second. sigma is measured, not tuned: the real MSFT 10-second mid st
 divided by sqrt(10), rounded to 4 decimals.
 
 For v6 (data/calib/MSFT_v6.params) and v8 (data/calib/MSFT_v8.params), runs f = 0, 0.1, ..., 1.0 for seeds 1..N
-(default 10), 3600 simulated seconds each, and measures every run with calibrate.py's code. The target is
-adverse.py's unexplained drift: the move of the mid against the resting order from 0 s to 1 s after an execution
-that no same-side aggressive order follows within 1 s (real MSFT 0.294 ticks). The 1x level of each market is the
-smallest f whose mean drift reaches the real value (the closest f if none does); 2x is min(2f, 1). Prints the whole
-curve, the chosen levels, and validate.py's full table for real, f = 0, 1x and 2x. The output is also written to
-data/sim/informed_MSFT.txt (git-ignored); the simulator's output files are deleted after each run is measured.
+(default 20), 3600 simulated seconds each, and measures every run with calibrate.py's code. Upper-bound rule, fixed
+before it was run: f_max is the largest f on the grid such that on BOTH markets the mean across seeds has
+  (a) the spread at 1 tick at least 90% of the time,
+  (b) the 10-second mid std at most 2 x real (2 x 1.2663 = 2.53 ticks),
+  (c) the 60-second move of the mid against resting orders at most 1.65 ticks (real 0.79 + 2 x its jackknife
+      standard error 0.43, from adverse.py).
+The stress-test levels are 0, f_max / 2 (rounded to the grid, halves up) and f_max. Prints the table per f and
+market (with adverse.py's unexplained drift for reference), f_max, and validate.py's full table for real and the
+three levels. The output is also written to data/sim/informed_MSFT.txt (git-ignored); the simulator's output files
+are deleted after each run is measured.
 
-Example: python informed.py --seeds 10
+Example: python informed.py --seeds 20
 """
 import argparse
 import math
@@ -32,6 +36,12 @@ MARKETS = (("v6", validate.CALIB / "MSFT_v6.params"), ("v8", validate.CALIB / "M
 FRACTIONS = [i / 10 for i in range(11)]
 OUTPUTS = ("_orders.txt", "_trades.txt", "_message.csv")
 DRIFT = "Unexplained drift: move 0 s to 1 s, executions not followed within 1 s (ticks)"
+SPREAD = "Spread 1 tick (time share)"
+STD10 = "Mid change std 10 s (ticks)"
+MOVE60 = "Mid move vs resting, all, 60 s (ticks)"
+MIN_SPREAD_1 = 0.90
+MAX_STD10_FACTOR = 2.0
+MAX_MOVE60 = 1.65  # real 0.79 + 2 x 0.43 (jackknife s.e. over 300 s blocks, adverse.py)
 
 
 def drift(r):
@@ -39,11 +49,6 @@ def drift(r):
 
 
 ROWS = ([(DRIFT, drift, "num")] + validate.TARGETS + validate.FLOW + validate.ADVERSE)
-CURVE = [(DRIFT, "drift"),
-         ("Mid change std 10 s (ticks)", "10 s std"),
-         ("Price moves per hour (1-tick spread)", "moves/h"),
-         ("Price moves that reverse the previous move", "reversals"),
-         ("Mid move vs resting, all, 1 s (ticks)", "1 s move")]
 
 
 def sim_job(args):
@@ -88,7 +93,7 @@ def render(rows):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--seeds", type=int, default=10)
+    ap.add_argument("--seeds", type=int, default=20)
     a = ap.parse_args()
     if a.seeds < 1:
         print("--seeds must be at least 1")
@@ -107,8 +112,9 @@ def main():
     validate.OUT.mkdir(parents=True, exist_ok=True)
     print(f"Measuring {files[0].name} ...", flush=True)
     real = real_job(files[0])
-    std10 = real["Mid change std 10 s (ticks)"]
+    std10 = real[STD10]
     sigma = round(std10 / math.sqrt(10), 4)
+    max_std10 = MAX_STD10_FACTOR * std10
     print(f"sigma = real 10-second mid std {std10:.4f} / sqrt(10) = {sigma:.4f} ticks per square root second", flush=True)
     jobs = [(label, str(params), f, seed, f"{sigma:.4f}") for label, params in MARKETS for f in FRACTIONS for seed in range(1, a.seeds + 1)]
     print(f"Running and measuring {len(jobs)} simulated hours ({len(MARKETS)} markets x {len(FRACTIONS)} fractions x {a.seeds} seeds) ...", flush=True)
@@ -118,32 +124,43 @@ def main():
     for (label, _, f, _, _), r in zip(jobs, results):
         runs.setdefault((label, f), []).append(r)
 
-    target = real[DRIFT]
+    kinds = {name: kind for name, _, kind in ROWS}
     lines = [f"{TICKER}: informed-flow STRESS TEST, not part of the validated simulator ({a.seeds} seeds per point, {validate.SECONDS} s each)",
              f"sigma = real 10-second mid std {std10:.4f} ticks / sqrt(10) = {sigma:.4f} ticks per square root second (measured, not tuned)",
-             f"Target: unexplained drift (adverse.py: move 0 s to 1 s after an execution that no same-side aggressive order follows within 1 s), real {validate.fmt(target, 'num')}",
+             f"Upper-bound rule (fixed before the run), means across seeds, on both markets: (a) spread at 1 tick >= {100 * MIN_SPREAD_1:.0f}%,"
+             f" (b) 10 s mid std <= {MAX_STD10_FACTOR:g} x real = {max_std10:.3f}, (c) 60 s move against resting orders <= {MAX_MOVE60:.2f} ticks",
              ""]
-    chosen = {}
+    ok = {}
     for label, params in MARKETS:
-        means = {f: mean_se([r[DRIFT] for r in runs[(label, f)]])[0] for f in FRACTIONS}
-        reach = [f for f in FRACTIONS if means[f] is not None and means[f] >= target]
-        f1 = reach[0] if reach else min((f for f in FRACTIONS if means[f] is not None), key=lambda f: abs(means[f] - target))
-        f2 = min(round(2 * f1, 1), 1.0)
-        chosen[label] = (f1, f2)
-        lines.append(f"{label} ({params.name}): curve over f (mean +- s.e. across seeds)")
-        rows = [["f"] + [short for _, short in CURVE]]
-        kinds = {name: kind for name, _, kind in ROWS}
+        lines.append(f"{label} ({params.name}): mean +- s.e. across seeds; (a) (b) (c) = parts of the rule")
+        rows = [["f", "spread 1 tick", "(a)", "10 s std", "(b)", "60 s move", "(c)", "all", "drift (reference)"]]
         for f in FRACTIONS:
-            rows.append([f"{f:.1f}"] + [cell([r[name] for r in runs[(label, f)]], kinds[name]) for name, _ in CURVE])
-        rows.append(["real"] + [validate.fmt(real[name], kinds[name]) for name, _ in CURVE])
+            rs = runs[(label, f)]
+            sp, sd, mv = (mean_se([r[k] for r in rs])[0] for k in (SPREAD, STD10, MOVE60))
+            parts = [sp is not None and sp >= MIN_SPREAD_1, sd is not None and sd <= max_std10, mv is not None and mv <= MAX_MOVE60]
+            ok[(label, f)] = all(parts)
+            yn = ["yes" if p else "no" for p in parts]
+            rows.append([f"{f:.1f}", cell([r[SPREAD] for r in rs], "pct"), yn[0], cell([r[STD10] for r in rs], "num"), yn[1],
+                         cell([r[MOVE60] for r in rs], "num"), yn[2], "yes" if all(parts) else "no", cell([r[DRIFT] for r in rs], "num")])
+        rows.append(["real", validate.fmt(real[SPREAD], "pct"), "", validate.fmt(real[STD10], "num"), "", validate.fmt(real[MOVE60], "num"), "", "",
+                     validate.fmt(real[DRIFT], "num")])
         lines += render(rows)
-        how = "smallest f whose mean drift reaches the real value" if reach else "no f reaches the real value; closest mean"
-        lines += [f"{label}: 1x = f {f1:.1f} ({how}), 2x = f {f2:.1f}", ""]
+        lines.append("")
+    passing = [f for f in FRACTIONS if all(ok[(label, f)] for label, _ in MARKETS)]
+    f_max = max(passing) if passing else None
+    if f_max is None:
+        lines.append("f_max: no f passes on both markets (not even f = 0)")
+        levels = [0.0]
+    else:
+        half = math.floor(f_max * 10 / 2 + 0.5) / 10
+        levels = sorted({0.0, half, f_max})
+        lines.append(f"f_max = {f_max:.1f} (largest f passing (a), (b) and (c) on both markets; passing: {', '.join(f'{f:.1f}' for f in passing)})")
+        lines.append(f"Stress-test levels: 0, f_max / 2 = {half:.1f}, f_max = {f_max:.1f}")
+    lines.append("")
 
     for label, params in MARKETS:
-        f1, f2 = chosen[label]
-        cols = [("f = 0", 0.0), (f"1x (f = {f1:.1f})", f1), (f"2x (f = {f2:.1f})", f2)]
-        lines.append(f"{label} ({params.name}): validation table, real vs the stress test at f = 0, 1x and 2x (mean +- s.e., {a.seeds} seeds)")
+        cols = [(f"f = {f:.1f}", f) for f in levels]
+        lines.append(f"{label} ({params.name}): validation table, real vs the stress-test levels (mean +- s.e., {a.seeds} seeds)")
         rows = [["Statistic", "Real"] + [c for c, _ in cols]]
         for name, _, kind in ROWS:
             rows.append([name, validate.fmt(real[name], kind)] + [cell([r[name] for r in runs[(label, f)]], kind) for _, f in cols])

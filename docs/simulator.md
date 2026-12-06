@@ -88,12 +88,12 @@ python validate.py MSFT 20 --params data\calib\MSFT_v8.params   # the same for a
 python adverse.py MSFT --sim v5=data\calib\MSFT_v5.params --sim v6=data\calib\MSFT_v6.params --sim v8=data\calib\MSFT_v8.params   # mid move against resting orders after trades, its causes, and clustering of aggressive orders; writes data\sim\adverse_MSFT.txt
 python adverse.py AAPL           # real hour only
 python sim_check.py              # ob and brute must reproduce the simulator's trades exactly; exits with 1 otherwise
-python informed.py --seeds 10    # informed-flow STRESS TEST (not part of the validated simulator): curve over f, 1x/2x levels, side effects; writes data\sim\informed_MSFT.txt
+python informed.py --seeds 20    # informed-flow STRESS TEST (not part of the validated simulator): upper bound f_max, levels 0, f_max/2, f_max, side effects; writes data\sim\informed_MSFT.txt
 ```
 
 ## Stress-test layer: informed flow
 
-**This is a stress test, not part of the validated simulator.** v6 (main) and v8 (robustness market) are unchanged and stay frozen. Without `informed=` or with `informed=0`, every output is byte-identical to the binary from before the layer existed. This was checked for v4-v8, seeds 1 and 2, 3,600 s, without the market maker and with two market-maker settings: 60 runs, comparing every output file and stderr. The layer asks one question: how would the market maker do if part of the aggressive flow knew where the price was going? It targets the gap described in "What v8 does not show": after a trade, the real mid keeps drifting against the resting order, and nothing in v6 or v8 makes it do so.
+**This is a stress test, not part of the validated simulator.** v6 (main) and v8 (robustness market) are unchanged and stay frozen. Without `informed=` or with `informed=0`, every output is byte-identical to the binary from before the layer existed. This was checked for v4-v8, seeds 1 and 2, 3,600 s, without the market maker and with two market-maker settings: 60 runs, comparing every output file and stderr. The layer asks one question: how would the market maker do if part of the aggressive flow knew where the price was going?
 
 **How it works.** `informed=<f> sigma=<s>` (both off by default; `sigma` is required when `f > 0`):
 
@@ -105,53 +105,67 @@ python informed.py --seeds 10    # informed-flow STRESS TEST (not part of the va
 
 **sigma is measured, not tuned.** It is the real MSFT 10-second mid std (1.2663 ticks, `calibrate.py`) divided by √10: **0.4004 ticks per square root second**.
 
-**Calibration** (`python informed.py --seeds 10`, about 6 minutes). The target is `adverse.py`'s unexplained drift: the move of the mid against the resting order from 0 s to 1 s, after executions that no same-side aggressive order follows within 1 s (real 0.294 ticks). The rule was fixed before the runs (a 1-seed trial ran first to test the script; nothing was changed after it): run f = 0, 0.1, ..., 1.0 with seeds 1-10 (3,600 s each). The 1x level is the smallest f whose mean drift reaches 0.294, or the closest f if none does; 2x is min(2f, 1). The whole curve (mean ± standard error across 10 seeds):
+**Why the first calibration target could not work.** The first attempt tried to calibrate f to the gap described in "What v8 does not show". The target was `adverse.py`'s unexplained drift: the move of the mid against the resting order from 0 s to 1 s, after executions that no same-side aggressive order follows within 1 s (real 0.294 ticks). The rule was to take the smallest f on the grid 0, 0.1, ..., 1.0 whose mean over 10 seeds reached 0.294. No f did:
 
-| f | v6 drift (ticks) | v6 10 s std | v8 drift (ticks) | v8 10 s std |
+| f | 0 | 0.5 | 0.9 | 1.0 |
 |---|---|---|---|---|
-| 0.0 | 0.026 ± 0.017 | 0.710 | 0.035 ± 0.020 | 0.841 |
-| 0.1 | -0.006 ± 0.027 | 0.792 | 0.076 ± 0.034 | 0.840 |
-| 0.2 | -0.005 ± 0.022 | 0.768 | 0.069 ± 0.027 | 0.820 |
-| 0.3 | 0.025 ± 0.014 | 0.704 | 0.084 ± 0.015 | 0.920 |
-| 0.4 | 0.029 ± 0.027 | 0.861 | 0.050 ± 0.021 | 0.800 |
-| 0.5 | 0.009 ± 0.030 | 0.924 | 0.093 ± 0.014 | 0.917 |
-| 0.6 | 0.021 ± 0.025 | 0.801 | 0.096 ± 0.024 | 0.862 |
-| 0.7 | 0.027 ± 0.049 | 0.929 | 0.086 ± 0.033 | 0.875 |
-| 0.8 | 0.001 ± 0.030 | 0.921 | 0.078 ± 0.023 | 0.924 |
-| 0.9 | 0.037 ± 0.022 | 0.916 | 0.110 ± 0.019 | 0.913 |
-| 1.0 | 0.063 ± 0.013 | 1.023 | 0.127 ± 0.031 | 0.876 |
-| Real | 0.294 | 1.266 | 0.294 | 1.266 |
+| v6 drift (ticks) | 0.026 ± 0.017 | 0.009 ± 0.030 | 0.037 ± 0.022 | 0.063 ± 0.013 |
+| v8 drift (ticks) | 0.035 ± 0.020 | 0.093 ± 0.014 | 0.110 ± 0.019 | 0.127 ± 0.031 |
 
-**No f reaches the real drift on either market.** So by the rule, 1x is the closest: **f = 1.0 for both v6 and v8**, and 2x = min(2.0, 1) = 1.0, the same as 1x. Even with every parent order informed, the drift reaches about a fifth of the real value on v6 (0.063) and less than half on v8 (0.127). On v6 the curve is flat within its errors up to f = 0.9. The likely reason is how the target is defined. It counts only executions that no same-side aggressive order follows within 1 s, and that excludes, by construction, the one channel this layer acts through: the side of aggressive orders. Within those executions, the mid can only move through cancels, moves and new limit orders, and in v6 and v8 those do not see the true price. The real drift therefore looks like quotes moving with information while no trades happen. Informed aggressive flow does not reproduce it, at any f.
+On v6 the curve is flat within its errors up to f = 0.9; the full curve is in `benchmarks.md`. This failure follows from the definitions. The target counts only executions that no same-side aggressive order follows within 1 s, and the only thing this layer changes is the side of aggressive orders. So in exactly the executions the target counts, the layer's effect has been taken out by construction. In those executions the mid can only move through cancels, moves and new limit orders, and in v6 and v8 those do not see the true price. The real unfollowed drift therefore most likely comes from quotes moving on information while no trades happen, for example liquidity providers pulling and re-placing quotes on news or related prices. The frozen simulator does not model that. No setting of this layer can reach the target, so the layer is not fitted to it. It is bounded instead.
 
-**Side effects at 1x** (f = 1.0, the same runs as 2x), against real and f = 0, mean ± standard error over the same 10 seeds:
+**Upper bound.** This rule was fixed before it was run. f_max is the largest f on the grid 0, 0.1, ..., 1.0 such that, on both v6 and v8 (seeds 1-20, 3,600 s each, means across seeds):
 
-| Statistic | Real | v6 f = 0 | v6 1x (f = 1.0) | v8 f = 0 | v8 1x (f = 1.0) |
-|---|---|---|---|---|---|
-| Unexplained drift, 0-1 s (ticks) | 0.294 | 0.026 ± 0.017 | 0.063 ± 0.013 | 0.035 ± 0.020 | 0.127 ± 0.031 |
-| Spread at 1 tick (share of time) | 98.02% | 98.61% ± 0.21% | 98.21% ± 0.21% | 98.52% ± 0.12% | 98.56% ± 0.08% |
-| Spread 3+ ticks | 0.01% | 0.47% ± 0.08% | 0.71% ± 0.10% | 0.36% ± 0.04% | 0.31% ± 0.03% |
-| Spread mean (ticks) | 1.020 | 1.023 ± 0.004 | 1.040 ± 0.007 | 1.021 ± 0.002 | 1.019 ± 0.001 |
-| Mid-price std over 1 s (ticks) | 0.387 | 0.264 ± 0.021 | 0.347 ± 0.033 | 0.299 ± 0.016 | 0.292 ± 0.010 |
-| Mid-price std over 10 s (ticks) | 1.266 | 0.710 ± 0.064 | 1.023 ± 0.084 | 0.841 ± 0.046 | 0.876 ± 0.025 |
-| Mid unchanged over 10 s | 49.11% | 87.86% ± 1.21% | 83.54% ± 1.37% | 76.93% ± 1.45% | 74.40% ± 1.02% |
-| Price moves per hour (at a 1-tick spread) | 480 | 223 ± 32 | 271 ± 26 | 307 ± 23 | 301 ± 17 |
-| Price moves that reverse the previous move | 46.28% | 73.72% ± 0.61% | 67.62% ± 0.56% | 68.54% ± 1.03% | 63.83% ± 1.21% |
-| Orders at the best bid, median | 17 | 20.50 ± 0.67 | 18.90 ± 0.75 | 14.70 ± 0.68 | 14.20 ± 0.51 |
-| Quantity at the best bid, median | 7,300 | 10,097 ± 455 | 9,310 ± 362 | 7,869 ± 328 | 7,647 ± 263 |
-| Orders queued at the traded price, median | 6 | 10.30 ± 0.72 | 8.10 ± 0.43 | 6.80 ± 0.29 | 6.70 ± 0.15 |
-| Executions per second | 1.822 | 1.221 ± 0.073 | 1.363 ± 0.077 | 1.526 ± 0.060 | 1.542 ± 0.037 |
-| New limit orders per second | 19.43 | 17.30 ± 0.69 | 18.73 ± 0.66 | 18.71 ± 0.47 | 18.49 ± 0.33 |
-| Mid move against a resting order, 0 s (ticks) | 0.218 | 0.330 ± 0.039 | 0.530 ± 0.080 | 0.300 ± 0.022 | 0.286 ± 0.020 |
-| Mid move against a resting order, 1 s | 0.888 | 0.544 ± 0.060 | 0.874 ± 0.105 | 0.558 ± 0.048 | 0.630 ± 0.030 |
-| Mid move against a resting order, 10 s | 0.797 | 0.506 ± 0.067 | 1.159 ± 0.116 | 0.602 ± 0.055 | 0.844 ± 0.033 |
-| Mid move against a resting order, 60 s | 0.789 | 0.528 ± 0.093 | 1.925 ± 0.184 | 0.579 ± 0.050 | 1.410 ± 0.078 |
+- (a) the spread is at 1 tick at least 90% of the time (part 1 of the acceptance rule);
+- (b) the 10-second mid std is at most 2 × real, 2.53 ticks (the upper half of part 2);
+- (c) the 60-second move of the mid against resting orders is at most 1.65 ticks: real 0.79 plus 2 × 0.43, its jackknife standard error over 300 s blocks (`adverse.py`).
 
-At f = 1.0 some statistics move toward real: the 10-second std rises (v6 from 0.710 to 1.023), and fewer moves reverse (v6 73.7% to 67.6%, v8 68.5% to 63.8%). The book is barely affected: spread, depth and order rates stay within a few standard errors of f = 0. But the move against resting orders keeps growing with the horizon. On v6 it reaches 1.93 ticks at 60 s, against a real 0.79 that peaks at 1-5 s and then falls back slightly (v8 1.41). In the real hour, the information in a trade is priced within seconds. Here the true price is a random walk that the mid only partly follows, and informed orders keep pushing in its direction for as long as the gap lasts, which adds a trend that is too long-lived. v6 at f = 1.0 also opens more wide spreads (3+ ticks 0.71% of the time against 0.47%, real 0.01%) and a larger move at the moment of a trade (0.530 against 0.218). The f = 0 columns use 10 seeds, so they differ slightly from the 20-seed validation tables above. The full tables, with every `validate.py` statistic and the 0-60 s moves for small and large aggressors, are written to `data\sim\informed_MSFT.txt`.
+The stress-test levels are 0, f_max / 2 (rounded to the grid) and f_max. `python informed.py --seeds 20` runs it in about 12 minutes. Mean ± standard error across 20 seeds:
 
-`sim_check.py` includes a v6 run with the layer at its 1x level, with the market maker on and the 2012 Nasdaq fees. Its trades are identical in `ob` and `brute`, and its accounting is exact.
+| f | v6 spread at 1 tick | v6 10 s std | v6 60 s move | v8 spread at 1 tick | v8 10 s std | v8 60 s move | Passes on both |
+|---|---|---|---|---|---|---|---|
+| 0.0 | 98.47% ± 0.14% | 0.809 ± 0.060 | 0.649 ± 0.070 | 98.56% ± 0.07% | 0.848 ± 0.026 | 0.581 ± 0.034 | yes |
+| 0.1 | 98.28% ± 0.12% | 0.844 ± 0.054 | 0.694 ± 0.076 | 98.70% ± 0.08% | 0.810 ± 0.038 | 0.627 ± 0.054 | yes |
+| 0.2 | 98.43% ± 0.10% | 0.806 ± 0.048 | 0.716 ± 0.070 | 98.70% ± 0.06% | 0.828 ± 0.048 | 0.759 ± 0.074 | yes |
+| 0.3 | 98.63% ± 0.09% | 0.769 ± 0.038 | 0.844 ± 0.067 | 98.67% ± 0.07% | 0.864 ± 0.030 | 0.902 ± 0.057 | yes |
+| 0.4 | 98.33% ± 0.10% | 0.870 ± 0.043 | 0.939 ± 0.057 | 98.58% ± 0.07% | 0.874 ± 0.040 | 0.914 ± 0.071 | yes |
+| 0.5 | 98.54% ± 0.10% | 0.877 ± 0.049 | 1.233 ± 0.089 | 98.53% ± 0.08% | 0.899 ± 0.031 | 1.191 ± 0.063 | yes |
+| 0.6 | 98.40% ± 0.11% | 0.859 ± 0.040 | 1.218 ± 0.083 | 98.68% ± 0.06% | 0.883 ± 0.028 | 1.265 ± 0.070 | yes |
+| 0.7 | 98.29% ± 0.14% | 0.895 ± 0.046 | 1.286 ± 0.082 | 98.63% ± 0.07% | 0.875 ± 0.027 | 1.345 ± 0.051 | yes |
+| **0.8** | 98.15% ± 0.14% | 0.951 ± 0.053 | 1.516 ± 0.112 | 98.65% ± 0.08% | 0.898 ± 0.035 | 1.336 ± 0.077 | **yes** |
+| 0.9 | 98.13% ± 0.10% | 0.963 ± 0.055 | **1.698 ± 0.127** | 98.66% ± 0.06% | 0.911 ± 0.030 | 1.627 ± 0.080 | no: v6 (c) |
+| 1.0 | 98.18% ± 0.16% | 1.042 ± 0.061 | **1.958 ± 0.114** | 98.51% ± 0.08% | 0.895 ± 0.023 | 1.460 ± 0.055 | no: v6 (c) |
+| Real | 98.02% | 1.266 | 0.789 | 98.02% | 1.266 | 0.789 | |
+
+**Result: f_max = 0.8, and the stress-test levels are 0, 0.4 and 0.8.** Only part (c) binds, and only on v6: its 60-second move crosses 1.65 at f = 0.9. v8 passes at every f. The spread and the 10-second std never come near their bounds; the 10-second std stays below the real value even at f = 1.0. The 60-second move is the statistic informed flow distorts most, because the true price is a random walk that the mid only partly follows. Informed orders keep pushing in its direction for as long as the gap lasts, so the move against resting orders keeps growing with the horizon. In the real hour it peaks at 1-5 s and then falls back slightly.
+
+**Side effects at the three levels**, against real (mean ± standard error, 20 seeds). The f = 0 columns reproduce the 20-seed validation tables above exactly: the runs are the same, because the layer is off.
+
+| Statistic | Real | v6 f = 0 | v6 f = 0.4 | v6 f = 0.8 | v8 f = 0 | v8 f = 0.4 | v8 f = 0.8 |
+|---|---|---|---|---|---|---|---|
+| Unexplained drift, 0-1 s (ticks) | 0.294 | 0.024 ± 0.016 | 0.007 ± 0.023 | 0.021 ± 0.021 | 0.063 ± 0.013 | 0.070 ± 0.016 | 0.063 ± 0.014 |
+| Spread at 1 tick (share of time) | 98.02% | 98.47% ± 0.14% | 98.33% ± 0.10% | 98.15% ± 0.14% | 98.56% ± 0.07% | 98.58% ± 0.07% | 98.65% ± 0.08% |
+| Spread 3+ ticks | 0.01% | 0.54% ± 0.06% | 0.62% ± 0.05% | 0.71% ± 0.07% | 0.32% ± 0.03% | 0.35% ± 0.03% | 0.32% ± 0.03% |
+| Mid-price std over 1 s (ticks) | 0.387 | 0.294 ± 0.018 | 0.302 ± 0.011 | 0.325 ± 0.017 | 0.295 ± 0.009 | 0.294 ± 0.012 | 0.292 ± 0.009 |
+| Mid-price std over 10 s (ticks) | 1.266 | 0.809 ± 0.060 | 0.870 ± 0.043 | 0.951 ± 0.053 | 0.848 ± 0.026 | 0.874 ± 0.040 | 0.898 ± 0.035 |
+| Mid unchanged over 10 s | 49.11% | 86.95% ± 0.88% | 86.20% ± 0.70% | 84.17% ± 0.94% | 77.15% ± 0.79% | 76.59% ± 0.93% | 76.56% ± 1.00% |
+| Price moves per hour (at a 1-tick spread) | 480 | 245 ± 21 | 259 ± 15 | 283 ± 23 | 303 ± 13 | 288 ± 13 | 275 ± 15 |
+| Price moves that reverse the previous move | 46.28% | 73.51% ± 0.57% | 70.08% ± 0.63% | 68.36% ± 0.67% | 68.72% ± 0.69% | 65.65% ± 0.88% | 63.56% ± 0.83% |
+| Orders at the best bid, median | 17 | 20.20 ± 0.52 | 20.15 ± 0.51 | 18.90 ± 0.62 | 14.35 ± 0.37 | 14.50 ± 0.50 | 14.60 ± 0.44 |
+| Quantity at the best bid, median | 7,300 | 9,876 ± 302 | 9,773 ± 248 | 9,203 ± 298 | 7,716 ± 191 | 7,813 ± 310 | 7,847 ± 253 |
+| Orders queued at the traded price, median | 6 | 9.70 ± 0.46 | 8.90 ± 0.29 | 8.40 ± 0.33 | 7.05 ± 0.19 | 7.00 ± 0.16 | 7.20 ± 0.21 |
+| Executions per second | 1.822 | 1.283 ± 0.052 | 1.314 ± 0.038 | 1.363 ± 0.050 | 1.524 ± 0.032 | 1.541 ± 0.045 | 1.460 ± 0.037 |
+| New limit orders per second | 19.43 | 17.75 ± 0.47 | 18.22 ± 0.33 | 18.82 ± 0.45 | 18.58 ± 0.27 | 18.44 ± 0.31 | 18.07 ± 0.32 |
+| Mid move against a resting order, 0 s (ticks) | 0.218 | 0.421 ± 0.042 | 0.396 ± 0.020 | 0.494 ± 0.043 | 0.275 ± 0.013 | 0.314 ± 0.026 | 0.283 ± 0.015 |
+| Mid move against a resting order, 1 s | 0.888 | 0.651 ± 0.057 | 0.628 ± 0.034 | 0.776 ± 0.054 | 0.566 ± 0.026 | 0.601 ± 0.040 | 0.601 ± 0.023 |
+| Mid move against a resting order, 10 s | 0.797 | 0.630 ± 0.066 | 0.750 ± 0.040 | 0.960 ± 0.069 | 0.595 ± 0.031 | 0.698 ± 0.044 | 0.807 ± 0.035 |
+| Mid move against a resting order, 60 s | 0.789 | 0.649 ± 0.070 | 0.939 ± 0.057 | 1.516 ± 0.112 | 0.581 ± 0.034 | 0.914 ± 0.071 | 1.336 ± 0.077 |
+
+As f rises, reversals fall toward real (v6 73.5% to 68.4%, v8 68.7% to 63.6%), and v6's 10-second std rises (0.809 to 0.951). The book barely changes: spread, depth and order rates stay within a few standard errors of f = 0. The unexplained drift does not change at all, as explained above. The main side effect is the growing move against resting orders at 10-60 s: at f_max it is 1.52 ticks on v6 and 1.34 on v8 at 60 s, against a real 0.79. That is what the market maker faces at the stress-test levels. The full tables, with every `validate.py` statistic and the 0-60 s moves for small and large aggressors, are written to `data\sim\informed_MSFT.txt`.
+
+`sim_check.py` includes a v6 run with the layer at f_max = 0.8, with the market maker on and the 2012 Nasdaq fees. Its trades are identical in `ob` and `brute`, and its accounting is exact.
 
 ## Limitations
 
 - Market simulator: frozen, with v6 as the main version and v8 as the robustness market for the market-maker experiments. The largest gap left: after an execution that no other same-side aggressive order follows within 1 s, the real mid still drifts 0.29 ticks against the resting order in the next second, against 0.06 (0.05 before the priority fix) in v8 and 0.02 in v6, and neither version has a mechanism for it. Both also move the price too rarely (v6 245 and v8 303 times per hour, against 480) and reverse too many moves (73.5% and 68.7%, against 46%), and the simulator is calibrated and validated on one stock and one hour only.
-- Informed-flow stress test (not part of the validated simulator): even with every aggressive parent order informed (f = 1.0), the unexplained drift reaches 0.063 ticks on v6 and 0.127 on v8, against 0.294, so its 1x and 2x levels are both f = 1.0; and the move against resting orders keeps growing to 60 s (1.93 ticks on v6 against 0.79). [Details](#stress-test-layer-informed-flow)
+- Informed-flow stress test (not part of the validated simulator): it cannot reproduce the unfollowed drift, which most likely comes from quotes moving on information without trades, so it is bounded rather than fitted: up to f_max = 0.8, where the 60-second move against resting orders reaches 1.52 ticks on v6 (real 0.79). [Details](#stress-test-layer-informed-flow)

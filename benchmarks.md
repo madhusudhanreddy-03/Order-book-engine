@@ -347,3 +347,66 @@
 
 - Run time, seed 1, 3,600 s plus warm-up, median of 5 (not interleaved with earlier entries): v6 0.46 s, v8 0.52 s (39,806 orders).
 - Correctness: sim_check.py, ten runs (v4-v8, each without and with the market maker), all passed; v8 without the market maker: 28,253 commands, 1,436 trades identical in ob and brute; with the market maker (patient): 27,327 commands, 1,496 trades, 45 fills matching the trades file.
+
+## Fees and rebates, and the informed-flow stress test (Dec 6)
+- Version: sim.cpp gains `rebate=` and `take_fee=` (dollars per share, at most 4 decimals, default 0) for the market maker, and `informed=` and `sigma=` for the informed-flow stress test (off by default; not part of the validated simulator). v6 stays main and v8 the robustness market, both frozen. Money is counted in integer units of $0.0001 (tick = 100 units, half-tick = 50). With fees on, cash includes rebates and fees, so cash + inventory x mid = net profit exactly; the pnl file gains gross_profit, rebates and fees columns, and stderr reports gross trading profit (= spread earned + inventory profit), rebates, fees and net profit.
+- Byte-identity: with rebate, take_fee and informed left out or zero (rebate=0 take_fee=0.0000 informed=0 sigma=0.4004), every output (orders, trades, messages, the three market-maker files, stderr) of v4-v8, seeds 1 and 2, 3,600 s, without the market maker and with eager (offset 0, size 100, skew 0.5, limit 1000) and patient (skew 0.2, limit 300, tol 1, latency 50) settings: 60 of 60 combinations byte-identical to the binary before the change. Build with -O2 -Wall: no warnings.
+- Correctness: sim_check.py, twelve runs (v4-v8 without and with the market maker; v6 patient with rebate=0.0029 take_fee=0.0030; v6 eager with the fees and the informed layer). All passed. v6 patient with fees: 33,383 commands, 1,298 trades identical in ob and brute, 50 fills (1 as taker, 83 shares), net 28.3929 = gross 16.140 + rebates 12.5019 - fees 0.2490. sim_check also checks that zero fees and informed=0 give byte-identical output in every market-maker run without fees, and that mm=0 with fees and informed=0 matches no arguments. Negative test: a fee of 0.2480 written into the last pnl row, and an assumed rebate of 0.0028, both fail the check.
+- Fee levels (Nasdaq Rule 7018, Exhibit 5 of SR-NASDAQ-2012-047, -053 and -103, read with pdftotext): $0.0030 per share executed to take liquidity in all three. Credits for displayed liquidity: $0.00295 (above 0.90% of consolidated volume), $0.0029 (above 0.45%), $0.0027 (more than 25 million shares a day), $0.0025 (several lower tiers), $0.0020 (other members).
+- sigma: real MSFT 10-second mid std 1.2663 ticks / sqrt(10) = 0.4004 ticks per square root second (calibrate.py's definition, after its 60 s warm-up).
+- First calibration (replaced): target adverse.py's unexplained drift (0-1 s move against the resting order after executions that no same-side aggressive order follows within 1 s), real 0.294 +- 0.038; rule: smallest f reaching 0.294 on the grid 0-1.0, 10 seeds (1-10), 3,600 s each, 220 runs, about 6 minutes on 16 cores. A one-seed trial ran first to test the script. No f reached the target: 1x would have been f = 1.0 on both markets, and 2x = min(2f, 1) = 1.0 too. The target excludes the layer's only channel (the side of aggressive orders) by construction, so it was replaced by the upper bound below. Mean +- s.e. over 10 seeds:
+
+| f | v6 drift | v6 10 s std | v6 moves per hour | v6 reversals | v6 1 s move | v8 drift | v8 10 s std | v8 moves per hour | v8 reversals | v8 1 s move |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 0.0 | 0.026 ± 0.017 | 0.710 ± 0.064 | 223 ± 32 | 73.72% ± 0.61% | 0.544 ± 0.060 | 0.035 ± 0.020 | 0.841 ± 0.046 | 307 ± 23 | 68.54% ± 1.03% | 0.558 ± 0.048 |
+| 0.1 | -0.006 ± 0.027 | 0.792 ± 0.056 | 274 ± 24 | 72.81% ± 0.70% | 0.592 ± 0.040 | 0.076 ± 0.034 | 0.840 ± 0.057 | 282 ± 23 | 66.52% ± 1.14% | 0.569 ± 0.060 |
+| 0.2 | -0.005 ± 0.022 | 0.768 ± 0.055 | 266 ± 18 | 71.30% ± 1.13% | 0.611 ± 0.063 | 0.069 ± 0.027 | 0.820 ± 0.040 | 268 ± 17 | 67.00% ± 0.99% | 0.553 ± 0.032 |
+| 0.3 | 0.025 ± 0.014 | 0.704 ± 0.051 | 207 ± 21 | 69.76% ± 1.17% | 0.502 ± 0.042 | 0.084 ± 0.015 | 0.920 ± 0.037 | 283 ± 14 | 65.62% ± 1.18% | 0.637 ± 0.030 |
+| 0.4 | 0.029 ± 0.027 | 0.861 ± 0.058 | 254 ± 19 | 69.68% ± 0.79% | 0.618 ± 0.042 | 0.050 ± 0.021 | 0.800 ± 0.037 | 284 ± 22 | 65.48% ± 1.29% | 0.498 ± 0.023 |
+| 0.5 | 0.009 ± 0.030 | 0.924 ± 0.075 | 220 ± 19 | 72.41% ± 1.00% | 0.619 ± 0.051 | 0.093 ± 0.014 | 0.917 ± 0.053 | 300 ± 19 | 64.59% ± 0.90% | 0.618 ± 0.059 |
+| 0.6 | 0.021 ± 0.025 | 0.801 ± 0.048 | 256 ± 23 | 69.52% ± 0.56% | 0.611 ± 0.054 | 0.096 ± 0.024 | 0.862 ± 0.035 | 271 ± 15 | 63.13% ± 0.79% | 0.596 ± 0.062 |
+| 0.7 | 0.027 ± 0.049 | 0.929 ± 0.047 | 290 ± 27 | 71.11% ± 0.66% | 0.787 ± 0.049 | 0.086 ± 0.033 | 0.875 ± 0.040 | 281 ± 22 | 63.33% ± 0.88% | 0.597 ± 0.034 |
+| 0.8 | 0.001 ± 0.030 | 0.921 ± 0.076 | 287 ± 30 | 67.73% ± 0.98% | 0.746 ± 0.080 | 0.078 ± 0.023 | 0.924 ± 0.034 | 288 ± 19 | 64.03% ± 1.29% | 0.617 ± 0.027 |
+| 0.9 | 0.037 ± 0.022 | 0.916 ± 0.042 | 291 ± 17 | 67.88% ± 0.79% | 0.698 ± 0.046 | 0.110 ± 0.019 | 0.913 ± 0.046 | 279 ± 18 | 61.04% ± 1.09% | 0.557 ± 0.023 |
+| 1.0 | 0.063 ± 0.013 | 1.023 ± 0.084 | 271 ± 26 | 67.62% ± 0.56% | 0.874 ± 0.105 | 0.127 ± 0.031 | 0.876 ± 0.025 | 301 ± 17 | 63.83% ± 1.21% | 0.630 ± 0.030 |
+| Real | 0.294 | 1.266 | 480 | 46.28% | 0.888 | 0.294 | 1.266 | 480 | 46.28% | 0.888 |
+
+- Upper bound (rule fixed before it was run): f_max is the largest f on the grid 0-1.0 such that on both v6 and v8 (seeds 1-20, 3,600 s each, means across seeds): (a) spread at 1 tick at least 90%; (b) 10 s mid std at most 2 x real = 2.533; (c) 60 s move against resting orders at most 1.65 ticks (real 0.789 + 2 x 0.426, its jackknife s.e. over 300 s blocks from adverse.py). Levels: 0, f_max / 2 (rounded to the grid, halves up), f_max. python informed.py --seeds 20: 440 runs, about 12 minutes on 16 cores; the simulator's files are deleted after each run is measured; full tables in data/sim/informed_MSFT.txt. Mean +- s.e. over 20 seeds (drift for reference, not part of the rule):
+
+| f | v6 spread at 1 tick | v6 10 s std | v6 60 s move | v6 drift | v8 spread at 1 tick | v8 10 s std | v8 60 s move | v8 drift | Passes on both |
+|---|---|---|---|---|---|---|---|---|---|
+| 0.0 | 98.47% ± 0.14% | 0.809 ± 0.060 | 0.649 ± 0.070 | 0.024 ± 0.016 | 98.56% ± 0.07% | 0.848 ± 0.026 | 0.581 ± 0.034 | 0.063 ± 0.013 | yes |
+| 0.1 | 98.28% ± 0.12% | 0.844 ± 0.054 | 0.694 ± 0.076 | 0.026 ± 0.019 | 98.70% ± 0.08% | 0.810 ± 0.038 | 0.627 ± 0.054 | 0.085 ± 0.021 | yes |
+| 0.2 | 98.43% ± 0.10% | 0.806 ± 0.048 | 0.716 ± 0.070 | 0.014 ± 0.013 | 98.70% ± 0.06% | 0.828 ± 0.048 | 0.759 ± 0.074 | 0.055 ± 0.015 | yes |
+| 0.3 | 98.63% ± 0.09% | 0.769 ± 0.038 | 0.844 ± 0.067 | 0.039 ± 0.013 | 98.67% ± 0.07% | 0.864 ± 0.030 | 0.902 ± 0.057 | 0.062 ± 0.015 | yes |
+| 0.4 | 98.33% ± 0.10% | 0.870 ± 0.043 | 0.939 ± 0.057 | 0.007 ± 0.023 | 98.58% ± 0.07% | 0.874 ± 0.040 | 0.914 ± 0.071 | 0.070 ± 0.016 | yes |
+| 0.5 | 98.54% ± 0.10% | 0.877 ± 0.049 | 1.233 ± 0.089 | 0.008 ± 0.019 | 98.53% ± 0.08% | 0.899 ± 0.031 | 1.191 ± 0.063 | 0.081 ± 0.012 | yes |
+| 0.6 | 98.40% ± 0.11% | 0.859 ± 0.040 | 1.218 ± 0.083 | 0.038 ± 0.017 | 98.68% ± 0.06% | 0.883 ± 0.028 | 1.265 ± 0.070 | 0.066 ± 0.017 | yes |
+| 0.7 | 98.29% ± 0.14% | 0.895 ± 0.046 | 1.286 ± 0.082 | 0.047 ± 0.030 | 98.63% ± 0.07% | 0.875 ± 0.027 | 1.345 ± 0.051 | 0.089 ± 0.019 | yes |
+| 0.8 | 98.15% ± 0.14% | 0.951 ± 0.053 | 1.516 ± 0.112 | 0.021 ± 0.021 | 98.65% ± 0.08% | 0.898 ± 0.035 | 1.336 ± 0.077 | 0.063 ± 0.014 | yes |
+| 0.9 | 98.13% ± 0.10% | 0.963 ± 0.055 | 1.698 ± 0.127 | 0.015 ± 0.030 | 98.66% ± 0.06% | 0.911 ± 0.030 | 1.627 ± 0.080 | 0.097 ± 0.013 | no: v6 (c) |
+| 1.0 | 98.18% ± 0.16% | 1.042 ± 0.061 | 1.958 ± 0.114 | 0.100 ± 0.019 | 98.51% ± 0.08% | 0.895 ± 0.023 | 1.460 ± 0.055 | 0.097 ± 0.023 | no: v6 (c) |
+| Real | 98.02% | 1.266 | 0.789 | 0.294 | 98.02% | 1.266 | 0.789 | 0.294 | |
+
+- Result: f_max = 0.8 (f = 0 to 0.8 pass on both; only (c) on v6 binds; v8 passes at every f). Stress-test levels: 0, 0.4, 0.8. The f = 0 rows reproduce the 20-seed v6 and v8 validation tables exactly (same runs, layer off). At f_max: v6 10 s std 0.951 (f = 0: 0.809), reversals 68.36% (73.51%), 60 s move 1.516 (0.649); v8 10 s std 0.898 (0.848), reversals 63.56% (68.72%), 60 s move 1.336 (0.581); the unexplained drift is unchanged (v6 0.021, v8 0.063). The side-effect table for 0, 0.4 and 0.8 is in docs/simulator.md.
+- Illustration, market maker (v6, seed 1, 3,600 s, mm=1 offset=0 size=100 skew=0.5 limit=1000 policy=eager, sigma=0.4004; fees = rebate=0.0029 take_fee=0.0030; one seed, so it shows the mechanics only). The eager market maker took no liquidity in any run, so fees paid are 0. First run, at the first calibration's levels (1x and 2x were both f = 1.0, so those rows are identical):
+
+| Informed flow | Fees | Net profit | Gross trading profit | Rebates | Fills | Markout 1 s | Markout 10 s |
+|---|---|---|---|---|---|---|---|
+| f = 0 | none | 3.040 | 3.040 | 0 | 317 | 0.545 | 0.558 |
+| f = 0 | 2012 Nasdaq | 89.6920 | 3.0400 | 86.6520 | 317 | 0.545 | 0.558 |
+| 1x (f = 1.0) | none | -160.755 | -160.755 | 0 | 204 | 0.931 | 1.130 |
+| 1x (f = 1.0) | 2012 Nasdaq | -104.4747 | -160.7550 | 56.2803 | 204 | 0.931 | 1.130 |
+| 2x (f = 1.0) | none | -160.755 | -160.755 | 0 | 204 | 0.931 | 1.130 |
+| 2x (f = 1.0) | 2012 Nasdaq | -104.4747 | -160.7550 | 56.2803 | 204 | 0.931 | 1.130 |
+
+- Illustration rerun at the upper-bound levels (the version in docs/market-maker.md):
+
+| Informed flow | Fees | Net profit | Gross trading profit | Rebates | Fills | Markout 1 s | Markout 10 s |
+|---|---|---|---|---|---|---|---|
+| f = 0 | none | 3.040 | 3.040 | 0 | 317 | 0.545 | 0.558 |
+| f = 0 | 2012 Nasdaq | 89.6920 | 3.0400 | 86.6520 | 317 | 0.545 | 0.558 |
+| f = 0.4 | none | 16.765 | 16.765 | 0 | 277 | 0.457 | 0.506 |
+| f = 0.4 | 2012 Nasdaq | 93.2003 | 16.7650 | 76.4353 | 277 | 0.457 | 0.506 |
+| f = 0.8 | none | -8.045 | -8.045 | 0 | 148 | 0.395 | 0.371 |
+| f = 0.8 | 2012 Nasdaq | 31.8503 | -8.0450 | 39.8953 | 148 | 0.395 | 0.371 |
