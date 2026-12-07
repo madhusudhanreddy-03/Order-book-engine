@@ -11,6 +11,13 @@ Sources (all read, none written):
   fig5  data/mm/results.csv, offset x informed flow
   fig6  data/mm/compete/retreat/results.csv (mm_compete.py), speed races
   fig7  data/mm/compete/{improve,retreat}/v6/two/s46_mm{,2}_pnl.csv
+  fig8  docs/design.md, Finding 10 (order latency, SPY hour and big.txt in one session)
+  fig9  docs/simulator.md, validation table (v1-v8 against the real hour, 20 seeds)
+  fig10 data/sim/adverse_MSFT.txt (adverse.py), section 3
+  fig11 data/mm/results.csv, queue position (baseline, 60 seeds pooled)
+  fig12 data/mm/compete/retreat/results.csv (mm_compete.py), skew in both skew modes
+  fig13 data/mm/compete/retreat/results.csv, one vs two market makers
+  fig14 data/mm/ablation/results.csv (mm_ablation.py), patient minus eager
 
 Needs matplotlib (on Windows the `py` launcher's Python has it).
 """
@@ -25,6 +32,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
+import matplotlib.ticker  # noqa: E402
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(ROOT, "docs", "figures")
@@ -471,6 +479,379 @@ def fig7():
     save(fig, "fig7_runaway.png")
 
 
+# ---------------------------------------------------------------- figure 8
+
+def md_table(text, first_header, what):
+    """Rows of the Markdown table whose header starts with `first_header`: {first cell: [other cells]}."""
+    start = find(r"^\| " + re.escape(first_header) + r" \|.*$", text, what).start()
+    rows = {}
+    for line in text[start:].splitlines()[2:]:
+        if not line.startswith("|"):
+            break
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        rows[cells[0]] = cells[1:]
+    header = [c.strip() for c in text[start:].splitlines()[0].strip().strip("|").split("|")][1:]
+    return header, rows
+
+
+def fig8():
+    doc = read("docs/design.md")
+    sec = doc[doc.index("**Finding 10:"):]
+    header, rows = md_table(sec, "Measure", "Finding 10 table")
+    cols = {"SPY hour": header.index("SPY hour"), "big.txt": header.index("Synthetic (`big.txt`)")}
+    pct = ["P50", "P99", "P99.9"]
+
+    def lat(name):
+        m = find(r"^([\d.]+) / ([\d.]+) / ([\d.]+) µs$", rows["Order P50 / P99 / P99.9"][cols[name]], f"{name} order latency")
+        return [float(x) for x in m.groups()]
+
+    data = {name: lat(name) for name in cols}
+    fig, ax = plt.subplots(figsize=(8.4, 4.4))
+    w = 0.36
+    series = [("big.txt (synthetic, 1,000,000 lines, 18% cancels)", "big.txt", GREY_DARK, -w / 2),
+              ("Real SPY hour (1,153,282 lines, 47% cancels)", "SPY hour", GREY_LIGHT, w / 2)]
+    for label, key, colour, dx in series:
+        xs = [i + dx for i in range(len(pct))]
+        ax.bar(xs, data[key], width=w - 0.03, color=colour, label=label)
+        for x, y, p in zip(xs, data[key], pct):
+            ax.text(x, y + 0.012, f"{y:.1f} µs", ha="center", va="bottom", fontsize=9)
+            note("fig8", f"{key} order {p}", f"{y:.1f}")
+    ax.set_xticks(range(len(pct)), [f"{p}\n(percentile)" for p in pct])
+    ax.tick_params(axis="x", length=0)
+    ax.set_ylabel("Latency per order (microseconds)")
+    ax.set_ylim(0, 0.75)
+    ax.legend(loc="upper left", fontsize=9)
+    title(fig, f"Order latency stays under 1 µs at P99.9: {data['big.txt'][2]:.1f} µs on big.txt, "
+               f"{data['SPY hour'][2]:.1f} µs on the real SPY hour",
+          "Each order timed on its own (std::chrono::steady_clock), matching only; median of 5 runs, both files "
+          "run interleaved in one session. Single-threaded, AMD Ryzen 7 7435HS, g++ -O2.")
+    footer(fig, "The Windows clock ticks about every 100 ns, so values are rounded to 0.1 µs; with 5 runs no standard "
+                "error is given. SPY's book is small (at most 705 resting orders), so it stays in cache. "
+                "Source: docs/design.md, Finding 10.")
+    frame(fig, 40, left=0.09, right=0.99)
+    save(fig, "fig8_latency.png")
+
+
+# ---------------------------------------------------------------- figure 9
+
+def fig9():
+    doc = read("docs/simulator.md")
+    header, rows = md_table(doc, "Statistic", "validation table")
+    versions = header[1:]
+    if versions != [f"v{i}" for i in range(1, 9)]:
+        sys.exit(f"make_figures: unexpected versions {versions}")
+
+    def cell(s):
+        if s == "-":
+            return None
+        m = find(r"^([\d,.]+)%?(?: ± ([\d,.]+)%?)?$", s, f"cell {s!r}")
+        return float(m.group(1).replace(",", "")), float((m.group(2) or "0").replace(",", ""))
+
+    # (row in the table, panel title, unit for the real value, acceptance band in the row's units or None, rule part)
+    stats = [("Spread at 1 tick (share of time)", "Spread at 1 tick", "%", (90, None), "≥ 90% (part 1)"),
+             ("Mid-price std over 10 s (ticks)", "Mid-price std over 10 s", " ticks", "x2", "½ to 2 × real (part 2)"),
+             ("Mid move against a resting order 1 s after it trades (ticks)", "Move against a resting order, 1 s",
+              " ticks", (0.59, 1.34), "0.59-1.34 (part 3)"),
+             ("Price moves per hour (at a 1-tick spread)", "Price moves per hour", "", (236, 944), "236-944 (part 4)"),
+             ("Price moves that reverse the previous move", "Moves that reverse the previous move", "%", None, None),
+             ("Orders at the best bid, median", "Orders at the best bid (median)", "", None, None)]
+    fig, axes = plt.subplots(2, 3, figsize=(10.2, 7.0), sharex=True)
+    xs = list(range(1, 9))
+    colours = {"v5": V5, "v6": V6, "v8": V8}
+    for ax, (row, name, unit, band, rule) in zip(axes.flat, stats):
+        cells = rows[row]
+        real = cell(cells[0])[0]
+        vals = [cell(c) for c in cells[1:]]
+        ratio = [v[0] / real if v else float("nan") for v in vals]
+        ax.axhline(1, color=REAL, linewidth=1, linestyle=(0, (4, 3)))
+        if band == "x2":
+            lo, hi = 0.5, 2.0
+        elif band:
+            lo = band[0] / real
+            hi = band[1] / real if band[1] else 1e9
+        if band:
+            ax.axhspan(lo, hi, color="#e8f0e8", zorder=0, label="acceptance band")
+        ax.plot(xs, ratio, color=GREY_LIGHT, linewidth=1.4, zorder=2)
+        for x, v, ver in zip(xs, vals, versions):
+            if not v:
+                continue
+            r, e = v[0] / real, v[1] / real
+            low = min(2 * e, r * 0.95)  # keep the bar above zero on the log axis
+            ax.errorbar([x], [r], yerr=[[low], [2 * e]], color=colours.get(ver, GREY_DARK), marker="o",
+                        markersize=6.5 if ver in colours else 5, capsize=2.5, elinewidth=1.1, zorder=3)
+            note("fig9", f"{name} {ver}", cells[1 + versions.index(ver)])
+        ax.set_yscale("log")
+        finite = [r for r in ratio if r == r]
+        ymin, ymax = min(finite + [1]), max(finite + [1])
+        if band and hi < 1e9:
+            ymax = max(ymax, hi)
+        if band:
+            ymin = min(ymin, lo)
+        ax.set_ylim(ymin / 1.6, ymax * 1.6)
+        lo_y, hi_y = ax.get_ylim()
+        ticks = [t * 10 ** k for k in range(-3, 2) for t in (1, 2, 5) if lo_y <= t * 10 ** k <= hi_y]
+        ax.yaxis.set_major_locator(matplotlib.ticker.FixedLocator(ticks))
+        ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda y, _: f"{y:g}"))
+        ax.yaxis.set_minor_locator(matplotlib.ticker.NullLocator())
+        ax.set_title(name, loc="left", fontsize=9.5, fontweight="bold", pad=17)
+        ax.text(0, 1.02, f"real {real:g}{unit}; " + (f"band: {rule}" if rule else "no acceptance limit"),
+                transform=ax.transAxes, fontsize=8.5, color=TEXT2, ha="left", va="bottom")
+        ax.set_xticks(xs, [f"v{x}" for x in xs])
+        ax.set_xlim(0.5, 8.5)
+    for ax in axes[:, 0]:
+        ax.set_ylabel("Simulated ÷ real (log scale)")
+    for ax in axes[1]:
+        ax.set_xlabel("Simulator version")
+    title(fig, "Only v6 is inside all four acceptance bands; every version reverses too many price moves, "
+               "and v7's double counting froze the price",
+          "Each statistic as simulated ÷ real (dashed line = real), mean of 20 one-hour seeds ± 2 s.e. (s.e. ÷ real). "
+          "Green band: the acceptance rule, fixed before the runs it judged. Missing points were not measured for that version. "
+          "v5 green, v6 blue, v8 orange.")
+    footer(fig, "Parts 1-2 were fixed before v3 (v1-v2 scored in hindsight), part 3 before v6, part 4 before v7; v8 was judged "
+                "with part 4 as 240-960 moves per hour and fails part 3 (0.566). Source: docs/simulator.md, validation table.")
+    fig._top -= 30 / (fig.get_figheight() * 72)  # room for the two-line panel titles
+    frame(fig, 34, left=0.07, right=0.99, hspace=0.42, wspace=0.22)
+    save(fig, "fig9_versions.png")
+
+
+# ---------------------------------------------------------------- figure 10
+
+def fig10():
+    text = read("data/sim/adverse_MSFT.txt")
+    block = text[text.index("3. Next aggressive order on the same side"):]
+    block = block[:block.index("\n4. ")]
+    header = find(r"^\s+Real\s+real pairs\s+(.*)$", block, "clustering header").group(1)
+    sims = re.findall(r"(v\d+) \(mean \+- s\.e\., (\d+) seeds\)", header)
+    gaps = ["0-1 ms", "1-10 ms", "10-100 ms", "100 ms-1 s", "> 1 s"]
+    pm = r"([\d.]+)% \+- ([\d.]+)% \(n (\d+)\)"
+    real, pairs, sim = [], [], {name: [] for name, _ in sims}
+    for gap in gaps:
+        line = find(r"^" + re.escape(gap) + r"\s+([\d.]+)%\s+(\d+)\s+(.*)$", block, f"clustering row {gap}")
+        real.append(float(line.group(1)))
+        pairs.append(int(line.group(2)))
+        for (name, _), (mean, se, n) in zip(sims, re.findall(pm, line.group(3))):
+            sim[name].append((float(mean), float(se), int(n)))
+    nseeds = dict(sims)["v6"]
+    fig, ax = plt.subplots(figsize=(9.0, 4.9))
+    xs = list(range(len(gaps)))
+    ax.plot(xs, real, color=REAL, marker="D", markersize=6.5, linewidth=2.2, label="Real MSFT (one hour; pairs per gap below)")
+    for x, r, n in zip(xs, real, pairs):
+        # placed where neither line passes: below the point while v6 is above it, above it once v6 is below
+        above, left = x >= 3, x == 1
+        ax.text(x + (-0.08 if left else 0.08), r + (1.5 if above else -2.0), f"{r:.1f}%", ha="right" if left else "left",
+                va="bottom" if above else "top", fontsize=8.5, color=REAL)
+        note("fig10", f"real {gaps[x]}", f"{r:.1f}")
+    for name, colour, marker, dx in [("v5", V5, "s", -0.05), ("v6", V6, "o", 0.05)]:
+        pts = sim[name]
+        ax.errorbar([x + dx for x in xs], [p[0] for p in pts], yerr=[2 * p[1] for p in pts], color=colour, marker=marker,
+                    markersize=6, linewidth=2, capsize=3, elinewidth=1.2,
+                    label=f"{name} (mean of {nseeds} seeds ± 2 s.e.)")
+        for x, p in zip(xs, pts):
+            note("fig10", f"{name} {gaps[x]}", f"{p[0]:.1f} ± {p[1]:.1f}")
+    ax.axhline(50, color="#888888", linewidth=0.8, linestyle=(0, (4, 3)))
+    ax.text(1.5, 49.2, "50% = no clustering", ha="center", va="top", fontsize=8.5, color=TEXT2)
+    ax.set_xticks(xs, [f"{g}\n({n} real pairs)" for g, n in zip(gaps, pairs)])
+    ax.set_xlabel("Time since the previous aggressive order")
+    ax.set_ylabel("Next aggressive order on the same side (%)")
+    ax.set_ylim(40, 105)
+    ax.set_xlim(-0.3, 4.45)
+    ax.legend(loc="upper right", fontsize=9)
+    v6 = sim["v6"]
+    title(fig, f"Real aggressive orders cluster on one side for up to a second; v6's sliced parent orders cluster "
+               f"below 100 ms (too strongly) but not beyond, v5 hardly at all",
+          "Probability that the next aggressive order is on the same side as the previous one, by the gap between them. "
+          "An aggressive order = consecutive executions with one timestamp and side.")
+    footer(fig, f"v5 has few short gaps (on average {sim['v5'][0][2]} pairs per seed under 1 ms, against {v6[0][2]} for v6), "
+                "hence its wide bar there. Real has no standard error in the saved report. "
+                "Source: data/sim/adverse_MSFT.txt (adverse.py), section 3.")
+    frame(fig, 58, left=0.08, right=0.99)
+    save(fig, "fig10_clustering.png")
+
+
+# ---------------------------------------------------------------- figure 11
+
+def fig11():
+    q = {}
+    for r in results_csv("data/mm/results.csv"):
+        if r["section"] == "queue" and r["experiment"] == "baseline":
+            q[(r["setting"], r["market"], r["metric"])] = (float(r["mean"]), float(r["se"]) if r["se"] else None, int(r["n"]))
+    buckets = ["0", "1-2", "3-5", "6-10", ">10"]
+    fig, axes = plt.subplots(1, 2, figsize=(9.6, 4.9))
+    w = 0.36
+    for market, colour, dx in [("v6", V6, -w / 2), ("v8", V8, w / 2)]:
+        xs = [i + dx for i in range(len(buckets))]
+        share = [100 * q[(b, market, "share_filled")][0] for b in buckets]
+        axes[0].bar(xs, share, width=w - 0.03, color=colour, label=market)
+        for x, s, b in zip(xs, share, buckets):
+            axes[0].text(x, s + 0.8, f"{s:.1f}%", ha="center", va="bottom", fontsize=8)
+            note("fig11", f"{market} filled share {b}", f"{s:.1f}")
+        mk = [q[(b, market, "mk10")] for b in buckets]
+        axes[1].bar(xs, [m[0] for m in mk], width=w - 0.03, color=colour, label=market,
+                    yerr=[2 * m[1] for m in mk], capsize=3, error_kw={"elinewidth": 1.2, "ecolor": "#333333"})
+        for x, m, b in zip(xs, mk, buckets):
+            axes[1].text(x, m[0] + 2 * m[1] + 0.015, f"{m[0]:.2f}", ha="center", va="bottom", fontsize=8)
+            note("fig11", f"{market} markout 10 s {b}", f"{m[0]:.3f} ± {m[1]:.3f}")
+    for ax in axes:
+        ax.set_xticks(range(len(buckets)), buckets)
+        ax.tick_params(axis="x", length=0)
+        ax.set_xlabel("Orders ahead at its price when the quote was placed")
+    axes[0].set_ylabel("Placed orders that were filled (%)")
+    axes[0].set_ylim(0, 54)
+    axes[0].set_title("Share of placed orders filled", loc="left", fontweight="bold")
+    axes[1].set_ylabel("Mid move against the market maker\n10 s after its fill (ticks)")
+    axes[1].set_ylim(0, 0.92)
+    axes[1].set_title("10 s markout of the fills", loc="left", fontweight="bold")
+    axes[0].legend(loc="upper left", fontsize=9, title="Market", title_fontsize=9)
+    m6, m8 = q[(">10", "v6", "mk10")][0], q[(">10", "v8", "mk10")][0]
+    title(fig, f"Fills from long queues are the least adversely selected on both markets ({m6:.2f} and {m8:.2f} ticks at 10 s "
+               f"with more than 10 ahead); on v6 a quote with nobody ahead rarely fills",
+          "Baseline eager market maker, every placed order bucketed by the orders ahead of it, all 60 one-hour seeds pooled. "
+          "Markout: quantity-weighted mean ± 2 s.e.")
+    footer(fig, "The markout s.e. treats fills as independent, so it understates the uncertainty; the filled share is a pooled count "
+                "with no s.e. Source: data/mm/results.csv (mm_experiments.py --seeds 60), queue position.")
+    frame(fig, 44, left=0.08, right=0.99, wspace=0.28)
+    save(fig, "fig11_queue_position.png")
+
+
+# ---------------------------------------------------------------- figure 12
+
+def fig12():
+    d = {}
+    for r in results_csv("data/mm/compete/retreat/results.csv"):
+        if r["section"] == "skew_modes" and r["setting"] in ("improve", "retreat") and r["metric"] in ("net", "maxdd"):
+            d[(r["setting"], r["who"], r["market"], r["metric"])] = (float(r["mean"]), float(r["se"]))
+    skews = ["0", "0.25", "0.5", "1", "2"]
+    fig, axes = plt.subplots(1, 2, figsize=(9.6, 5.2), sharey=True)
+    for ax, (market, colour) in zip(axes, [("v6", V6), ("v8", V8)]):
+        for mode, style, face in [("improve", "-", colour), ("retreat", (0, (4, 2.5)), "white")]:
+            pts = [(d[(mode, s, market, "maxdd")], d[(mode, s, market, "net")]) for s in skews]
+            ax.plot([p[0][0] for p in pts], [p[1][0] for p in pts], color=colour, linestyle=style, linewidth=1.4, zorder=2)
+            for s, (dd, net) in zip(skews, pts):
+                if mode == "retreat" and s == "0":
+                    continue  # skew 0 is the same run in both modes
+                ax.errorbar([dd[0]], [net[0]], xerr=[2 * dd[1]], yerr=[2 * net[1]], color=colour, marker="o",
+                            markersize=7, markerfacecolor=face, markeredgewidth=1.6, capsize=2.5, elinewidth=1, zorder=3)
+                note("fig12", f"{market} {mode} skew {s} net", f"{fmt(net[0])} ± {fmt(net[1])}")
+                note("fig12", f"{market} {mode} skew {s} max drawdown", f"{fmt(dd[0])} ± {fmt(dd[1])}")
+                label = "skew 0 (both modes)" if s == "0" else f"{s}"
+                # label placement (points), chosen to keep clear of the lines and error bars
+                place = {("improve", "0"): (-8, 12, "right"), ("retreat", "0.25"): (7, 5, "left"),
+                         ("retreat", "0.5"): ((-15, 2, "right") if market == "v6" else (0, 9, "center")),
+                         ("retreat", "1"): (-16, 0, "right"), ("retreat", "2"): (-16, 0, "right"),
+                         ("improve", "1"): (7, 7, "left"), ("improve", "2"): (7, 7, "left")}
+                dx, dy, ha = place.get((mode, s), (7, -11, "left"))
+                ax.annotate(label, (dd[0], net[0]), xytext=(dx, dy), textcoords="offset points", fontsize=8.5,
+                            color=GREY_DARK, ha=ha, va="center")
+        ax.plot([], [], color=colour, linestyle="-", marker="o", markerfacecolor=colour, label="improve mode")
+        ax.plot([], [], color=colour, linestyle=(0, (4, 2.5)), marker="o", markerfacecolor="white", label="retreat mode")
+        ax.axhline(0, color="#888888", linewidth=0.8)
+        ax.set_xlim(0, 105)
+        ax.set_xlabel("Maximum drawdown of net profit within the hour ($)")
+        ax.set_title(market, loc="left", fontweight="bold", color=colour)
+        ax.legend(loc="lower right", fontsize=9)
+        ax.grid(axis="x", color="#e6e6e6", linewidth=0.8)
+    axes[0].set_ylabel("Net profit (dollars per simulated hour)")
+    axes[0].set_ylim(-45, 125)
+    title(fig, "Skew 0 has the largest drawdowns; above it, retreat mode keeps profit up and drawdown small as skew grows, "
+               "while improve mode's profit falls, most on v8",
+          "One baseline eager market maker, skew 0, 0.25, 0.5, 1 and 2 (labels); mean of 60 one-hour seeds ± 2 s.e. on both axes. "
+          "Improve: inventory may make a quote more aggressive; retreat: it never does.")
+    footer(fig, "Best single setting on v6: improve at skew 0.25 ($101.10). Source: data/mm/compete/retreat/results.csv "
+                "(mm_compete.py; the improve-mode runs reproduce data/mm/results.csv).")
+    frame(fig, 44, left=0.08, right=0.99, wspace=0.06)
+    save(fig, "fig12_skew_modes.png")
+
+
+# ---------------------------------------------------------------- figure 13
+
+def fig13():
+    d = {}
+    for r in results_csv("data/mm/compete/retreat/results.csv"):
+        if r["section"] in ("1", "5a") and r["metric"] == "net":
+            d[(r["setting"], r["who"], r["market"])] = (float(r["mean"]), float(r["se"]), int(r["n"]))
+    groups = [("One alone", "{one}", "mm"), ("Each of two\n(mean of the two)", "{two}", "mean"),
+              ("Both together", "{two}", "total")]
+    fig, axes = plt.subplots(1, 2, figsize=(9.6, 4.9), sharey=True)
+    w = 0.36
+    n = d[("one", "mm", "v6")][2]
+    for ax, (one, two, name) in zip(axes, [("one", "two", "No informed flow"), ("one_f", "two_f", "Informed flow f = 0.4")]):
+        for market, colour, dx in [("v6", V6, -w / 2), ("v8", V8, w / 2)]:
+            xs = [i + dx for i in range(len(groups))]
+            pts = [d[(key.format(one=one, two=two), who, market)] for _, key, who in groups]
+            ax.bar(xs, [p[0] for p in pts], width=w - 0.03, color=colour, label=market,
+                   yerr=[2 * p[1] for p in pts], capsize=3, error_kw={"elinewidth": 1.2, "ecolor": "#333333"})
+            for x, p, (_, _, who) in zip(xs, pts, groups):
+                ax.text(x, p[0] + 2 * p[1] + 1.5, fmt(p[0]), ha="center", va="bottom", fontsize=8.5)
+                note("fig13", f"{market} {name} {who}", f"{fmt(p[0])} ± {fmt(p[1])}")
+        ax.axhline(0, color="#888888", linewidth=0.8)
+        ax.set_xticks(range(len(groups)), [g[0] for g in groups])
+        ax.tick_params(axis="x", length=0)
+        ax.set_title(name, loc="left", fontweight="bold")
+    axes[0].set_ylabel("Net profit (dollars per simulated hour)")
+    axes[0].set_ylim(0, 112)
+    axes[1].legend(loc="upper right", fontsize=9, title="Market", title_fontsize=9)
+    title(fig, "Without informed flow a second market maker splits the profit rather than destroying it: "
+               "the two together make about what one makes alone",
+          f"Identical baseline eager market makers at 0 ms, retreat skew mode; mean of {n} one-hour seeds ± 2 s.e. "
+          "With f = 0.4 the markets disagree: on v6 two make more together than one, on v8 less.")
+    footer(fig, "Total minus alone: +$3.38 ± 14.02 (v6) and +$15.57 ± 7.95 (v8) without informed flow; +$22.15 ± 6.66 and "
+                "−$20.77 ± 8.76 at f = 0.4. Source: data/mm/compete/retreat/results.csv (mm_compete.py), sections 1 and 5a.")
+    for label, shown in [("total-alone v6", "3.38 ± 14.02"), ("total-alone v8", "15.57 ± 7.95"),
+                         ("total-alone f v6", "22.15 ± 6.66"), ("total-alone f v8", "20.77 ± 8.76")]:
+        note("fig13", label, shown)
+    frame(fig, 44, left=0.08, right=0.99, wspace=0.06)
+    save(fig, "fig13_one_vs_two.png")
+
+
+# ---------------------------------------------------------------- figure 14
+
+def fig14():
+    d = {}
+    for r in results_csv("data/mm/ablation/results.csv"):
+        if r["section"] == "patient_minus_eager":
+            d[(r["variant"], r["setting"])] = (float(r["mean"]), float(r["se"]), int(r["n"]))
+    variants = [("v8", "v8 (all four parts)", V8),
+                ("v8_react_off", "v8, no pulls after price moves\n(move_react=off)", V8),
+                ("v8_split", "v8, a replace as cancel + new order\n(move_mode=split)", V8),
+                ("v8_first_v6", "v8, first piece not sized by queue\n(first_piece=v6)", V8),
+                ("v8_keep", "v8, same-price move keeps priority\n(same_price=keep)", V8),
+                ("v6", "v6 (reference)", V6),
+                ("v6_first_queue", "v6 with queue-sized first piece\n(first_piece=queue)", V6)]
+    tols = [("policy-patient_tol-1", "patient tol 1", "o", -0.17, -0.45),
+            ("policy-patient_tol-2", "patient tol 2", "s", 0.17, 0.0)]
+    fig, ax = plt.subplots(figsize=(9.6, 5.8))
+    ys = list(range(len(variants)))[::-1]
+    n = d[("v8", tols[0][0])][2]
+    for (key, _, colour), y in zip(variants, ys):
+        for setting, _, marker, dy, t in tols:
+            m, se, _ = d[(key, setting)]
+            ax.errorbar([m], [y + dy], xerr=[2 * se], color=shade(colour, t), marker=marker, markersize=7,
+                        linestyle="none", capsize=3, elinewidth=1.3)
+            ax.text(m + 2 * se + 1.5, y + dy, fmt(m, sign=True).replace("-", "−"), ha="left", va="center", fontsize=8)
+            note("fig14", f"{key} {setting}", f"{fmt(m)} ± {fmt(se)}")
+    for _, label, marker, _, t in tols:
+        ax.plot([], [], marker=marker, color=shade(GREY_DARK, t), linestyle="none", markersize=7, label=label)
+    ax.axhline(ys[4] - 0.5, color="#bbbbbb", linewidth=0.8)
+    ax.axvline(0, color="#888888", linewidth=0.9)
+    ax.set_yticks(ys, [v[1] for v in variants], fontsize=8.5)
+    for tick, (_, _, colour) in zip(ax.get_yticklabels(), variants):
+        tick.set_color(colour)
+    ax.set_xlabel("Net profit, patient minus eager (dollars per simulated hour; > 0: patient wins)")
+    ax.set_xlim(-72, 40)
+    ax.grid(axis="x", color="#e6e6e6", linewidth=0.8)
+    ax.grid(axis="y", visible=False)
+    ax.tick_params(axis="y", length=0)
+    ax.legend(loc="lower right", fontsize=9)
+    off = d[("v8_react_off", tols[1][0])][0]
+    title(fig, f"Patient tol 2's lead on v8 disappears when any one part of v8 is switched off; without the pulls after "
+               f"price moves eager wins by ${fmt(-off)}, about as much as on v6",
+          f"Paired difference on the same seed, mean of {n} one-hour seeds ± 2 s.e. Switches are diagnostics: "
+          "a market with one switched off is neither calibrated nor validated.")
+    footer(fig, "Baseline eager vs patient tol 1 and 2, improve skew mode. Source: data/mm/ablation/results.csv (mm_ablation.py).")
+    frame(fig, 40, left=0.27, right=0.99)
+    save(fig, "fig14_ablation.png")
+
+
 # ---------------------------------------------------------------- check
 
 DOCS = {
@@ -481,6 +862,13 @@ DOCS = {
     "fig5": ["docs/market-maker.md", "benchmarks.md"],
     "fig6": ["docs/market-maker.md", "benchmarks.md"],
     "fig7": ["docs/market-maker.md", "benchmarks.md"],
+    "fig8": ["docs/design.md", "benchmarks.md", "README.md"],
+    "fig9": ["docs/simulator.md", "benchmarks.md"],
+    "fig10": ["docs/simulator.md", "benchmarks.md", "data/sim/adverse_MSFT.txt"],
+    "fig11": ["docs/market-maker.md", "benchmarks.md"],
+    "fig12": ["docs/market-maker.md", "benchmarks.md"],
+    "fig13": ["docs/market-maker.md", "benchmarks.md"],
+    "fig14": ["docs/market-maker.md", "benchmarks.md"],
 }
 
 
@@ -498,7 +886,7 @@ def check():
 
 
 def main():
-    for f in (fig1, fig2, fig3, fig4, fig5, fig6, fig7):
+    for f in (fig1, fig2, fig3, fig4, fig5, fig6, fig7, fig8, fig9, fig10, fig11, fig12, fig13, fig14):
         f()
     print()
     for fig, label, shown in PLOTTED:

@@ -299,6 +299,10 @@ SPY's hour is the main real-data number: it has about as many lines as `big.txt`
 
 The same caution as in Finding 9 applies. The books are small: SPY has at most 705 resting orders on 163 price levels, so everything stays in cache. The largest book is INTC's (5,036 resting orders, inflated by the leftover orders of its 10-level file), and it runs at the same speed. The replay ignores timestamps, so this measures how fast the engine works through the events, not how it handles real bursts. In this session AAPL matched in 0.0108 s and `big.txt` in 0.1625 s, against 0.0112 s and 0.165 s in Finding 9: drift between sessions, so compare only within one session.
 
+![Order latency percentiles on big.txt and the real SPY hour](figures/fig8_latency.png)
+
+Compare the two bars at P99.9: at that percentile an order takes at most 0.6 µs on `big.txt` and 0.3 µs on the real SPY hour, whose small book stays in cache.
+
 **Lessons from measurement bugs.** Two bugs affected earlier numbers and are corrected above. (1) Cancel percentiles were indexed with the order count instead of the cancel count, so they read unwritten memory and showed 0 µs. (2) The duplicate-insertion bug in [Testing](testing.md#testing) item 6 made one version's P99.9 look like 6.3 µs; with the bug fixed it is 2.3 µs. Both were found by distrusting numbers that looked too good or unexplained, and checking them against the reference engine.
 
 ## Limitations and next steps

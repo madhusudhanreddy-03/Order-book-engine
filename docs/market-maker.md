@@ -415,6 +415,10 @@ Fills with more than 10 ahead have the smallest markouts on both markets (1 s: 0
 
 In plain words, the guess holds except for one part. A 0-ahead quote is a new best price inside a briefly wide spread, not a level behind the best. It is gone within milliseconds, while long queues sit at levels that last minutes, and fills there are the least adversely selected.
 
+![Share of placed orders filled and 10 s markout by orders ahead, v6 and v8](figures/fig11_queue_position.png)
+
+Compare the bars for more than 10 ahead: on both markets these fills have the smallest 10-second markout (0.234 and 0.442 ticks), while on v6 an order placed with nobody ahead fills only 12.6% of the time, against 37.2% on v8.
+
 **Queue position, baseline: all fills of 60 seeds pooled, bucketed by orders ahead when placed (markout: quantity-weighted mean ± per-fill standard error, ticks)**
 
 | Orders ahead | Placed v6 | Placed v8 | Fills v6 | Fills v8 | Filled share v6 | Filled share v8 | Markout 1 s v6 | Markout 1 s v8 | Markout 10 s v6 | Markout 10 s v8 |
@@ -490,6 +494,10 @@ These runs use the same seeds with and without the baseline market maker. All tr
 - **The switched markets show which part matters, not what a market maker would earn.** They are not sensible markets in every respect (last table). Without the pulls, 85% of price moves reverse (real 46%) and the 1 s move against resting orders falls to 0.35 ticks (real 0.89). With `first_piece=v6`, the price moves 152 times an hour (real 480).
 
 **What it means for the market-maker results.** Whether eager or patient quoting wins depends on how often the price keeps moving after a level is taken out. Both markets get this wrong in the same direction: real MSFT reverses 46% of its price moves, v6 73.5% and v8 68.7%. v8 differs from v6 toward the real market. That suggests, but does not show, that the real market would favour patient quoting at least as much as v8 does.
+
+![Patient minus eager net profit on v8 with each diagnostic switch flipped, and on v6](figures/fig14_ablation.png)
+
+Look at the squares (patient tol 2): every switch removes v8's patient lead, and `move_react=off` moves it furthest, to -$53.57, next to v6's -$47.98.
 
 **Net profit ($ per hour) and paired difference patient - eager (* = more than 2 standard errors); last two columns: change of that difference from the same market's default (paired by seed)**
 
@@ -675,6 +683,10 @@ Inventory skew in the two modes, one market maker, 60 seeds, all seeds (improve 
 
 In short: retreat is the safer rule and the better one on v8 at any skew; on v6 a small improve-mode skew still earns most, alone. With a competitor, improve mode is not usable in this simulator because of the runaway.
 
+![Net profit against maximum drawdown for each skew, improve and retreat mode, v6 and v8](figures/fig12_skew_modes.png)
+
+Follow each market's two lines from skew 0.25 to 2: retreat mode (dashed, hollow markers) keeps most of its profit while its drawdown shrinks, and improve mode (solid) loses profit as the skew grows, ending below zero at skew 2 on both markets.
+
 ### Surprises
 
 1. **The two improve-mode market makers can drive the price away** (14 of 1,200 hours, up to 1,177 ticks), and a different, rarer loop remains in retreat mode (one spread blowout in 1,200 hours, profitable for the market makers). Both come from each market maker setting its quote relative to the other's when the background book is empty on one side.
@@ -807,7 +819,7 @@ In short: retreat is the safer rule and the better one on v8 at any skew; on v6 
 
 **Inventory skew, one market maker, both skew modes: fills per hour, max |inventory|, 1 s markout (ticks) and max drawdown ($)**
 
-| Skew | Fills/h improve v6 | Fills/h retreat v6 | Fills/h improve v8 | Fills/h retreat v8 | Max \|inv\| improve v6 | Max \|inv\| retreat v6 | Max \|inv\| Markout 60 s improve v6 | Markout 60 s retreat v6 | Markout 60 s improve v8 | Markout 60 s retreat v8 |
+| Skew | Fills/h improve v6 | Fills/h retreat v6 | Fills/h improve v8 | Fills/h retreat v8 | Max \|inv\| improve v6 | Max \|inv\| retreat v6 | Max \|inv\| improve v8 | Max \|inv\| retreat v8 | Markout 1 s improve v6 | Markout 1 s retreat v6 | Markout 1 s improve v8 | Markout 1 s retreat v8 | Max drawdown $ improve v6 | Max drawdown $ retreat v6 | Max drawdown $ improve v8 | Max drawdown $ retreat v8 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | skew 0 | 380.2 ± 10.0 | 380.2 ± 10.0 | 561.4 ± 10.7 | 561.4 ± 10.7 | 998 ± 2 | 998 ± 2 | 1,000 ± 0 | 1,000 ± 0 | 0.450 ± 0.012 | 0.450 ± 0.012 | 0.481 ± 0.009 | 0.481 ± 0.009 | 78.74 ± 5.81 | 78.74 ± 5.81 | 88.57 ± 5.59 | 88.57 ± 5.59 |
 | skew 0.25 | 371.1 ± 8.7 | 311.9 ± 7.1 | 539.8 ± 10.0 | 451.1 ± 9.4 | 440 ± 13 | 505 ± 14 | 406 ± 7 | 429 ± 10 | 0.479 ± 0.013 | 0.485 ± 0.014 | 0.553 ± 0.009 | 0.471 ± 0.010 | 23.13 ± 3.44 | 27.86 ± 2.26 | 25.86 ± 1.82 | 23.14 ± 1.69 |
