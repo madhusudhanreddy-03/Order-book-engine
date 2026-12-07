@@ -12,7 +12,7 @@ The market maker is an optional agent inside `sim.cpp`, turned on with `mm=1` an
 - Rebates earned = rebate × passive shares; fees paid = take_fee × shares taken.
 - Net profit = gross trading profit + rebates earned - fees paid.
 
-With fees on, `cash` in the pnl file and the summary includes rebates and fees, so the identity cash + inventory × mid = profit (the net profit) still holds exactly. The pnl file gains three columns, `gross_profit`, `rebates` and `fees` (4 decimals), and stderr reports the gross trading profit (= spread earned + inventory profit), the rebates and fees with the shares they were paid on, the net profit, and the maximum drawdown of the per-second net profit. `sim_check.py` recomputes rebates and fees from the fills file's `taker` column. In every pnl row it checks cash + inventory × mid = profit and gross profit + rebates - fees = profit, and it checks the last row and the summary against the fills. It runs this for a v6 run with `rebate=0.0029 take_fee=0.0030` (patient policy, which also takes liquidity), and for a v6 run that adds the informed-flow stress test.
+With fees on, `cash` in the pnl file and the summary includes rebates and fees, so the identity cash + inventory × mid = profit (the net profit) still holds exactly. The pnl file gains three columns, `gross_profit`, `rebates` and `fees` (4 decimals), and stderr reports the gross trading profit (= spread earned + inventory profit), the rebates and fees with the shares they were paid on, the net profit, and the maximum drawdown of the per-second net profit. `sim_check.py` recomputes rebates and fees from the fills file's `taker` column. In every pnl row it checks cash + inventory × mid = profit and gross profit + rebates - fees = profit, and it checks the last row and the summary against the fills. It runs this for a v6 run with `rebate=0.0029 take_fee=0.0030` (patient policy with `latency=50`, so some of its quotes cross the book on arrival and take liquidity; with latency 0 the patient policy never crossed the book in the experiments in [Results](#results)), and for a v6 run that adds the informed-flow stress test.
 
 **Fee levels (Nasdaq, 2012).** The simulator is calibrated to MSFT on Nasdaq on 2012-06-21, so the fees are Nasdaq's 2012 levels for securities priced at $1 or more (Rule 7018, executions in the Nasdaq Market Center). Sources: three of Nasdaq's 2012 fee filings with the SEC (Exhibit 5, the rule text):
 
@@ -33,7 +33,7 @@ Rebates were tiered by monthly volume. In these filings the credit for displayed
 | f = 0.8 | none | -$8.05 | -$8.05 | $0 | $0 | 148 | 0.395 | 0.371 |
 | f = 0.8 | 2012 Nasdaq | $31.85 | -$8.05 | $39.90 | $0 | 148 | 0.395 | 0.371 |
 
-This is one seed, so it shows how the accounting works and does not measure an effect. For example, the markouts here fall as f rises, against what the 20-seed side-effect table in the simulator docs shows for the market as a whole. Two things hold by construction and do not depend on the seed:
+This is one seed, so it shows how the accounting works and does not measure an effect. For example, on this seed the markouts fall as f rises. Across seeds they rise: from f = 0 to f = 0.8, the 1 s markout went from 0.465 to 0.633 ticks on v6 with 20 seeds, and from 0.506 to 0.645 on v6 and 0.594 to 0.732 on v8 with 60 seeds (see [Results, E](#e-informed-flow-stress-test)). Two things hold by construction and do not depend on the seed:
 
 - Fees change only the accounting: with and without them, the fills, gross trading profit and markouts are identical.
 - This eager market maker never takes liquidity, so it pays no take fee, and the rebate is $0.0029 × its traded shares (29,880 at f = 0).
@@ -42,336 +42,406 @@ On this seed the rebate is most of the net profit at every level: $86.65 of $89.
 
 ## Results
 
-**What was run.** `python mm_experiments.py` (standard library only) runs every distinct setting of the seven experiments below on v6 (`data\calib\MSFT.params`, the main market) and v8 (`data\calib\MSFT_v8.params`, the robustness market), seeds 1-20, one simulated hour each, plus the same seeds without the market maker. That is 26 market-maker settings (duplicates between experiments run once) and 1 without, × 2 markets × 20 seeds = 1,080 runs. On a 16-process pool they took 94.6 s (1 min 35 s in all), and a second full run gave identical numbers. Outputs are in `data\mm\` (git-ignored): `results.csv` (every statistic below with its mean, standard error and n), `runs.csv` (one row per run), `tables.md` and `report.txt`. Each run's `_message.csv` and `_orders.txt` are deleted, because the experiments do not use them.
+**What was run.** `python mm_experiments.py --seeds 60` (standard library only) runs every distinct setting of the seven experiments below on v6 (`data\calib\MSFT.params`, the main market) and v8 (`data\calib\MSFT_v8.params`, the robustness market), seeds 1-60, one simulated hour each, plus the same seeds without the market maker. That is 26 market-maker settings (duplicates between experiments run once) and 1 without, × 2 markets × 60 seeds = 3,240 runs. On a 16-process pool they took 262.1 s (4 min 24 s end to end). The first round used seeds 1-20; the number of seeds for the second round, 60, was fixed before any new result was seen. Seeds 1-20 of the 60-seed run reproduce the 20-seed run exactly. Outputs are in `data\mm\` (git-ignored): `results.csv` (every statistic below with its mean, standard error and n), `runs.csv` (one row per run), `tables.md` and `report.txt`. Each run's `_message.csv` and `_orders.txt` are deleted after use; the baseline runs' message files are read first, for the queue-position check.
 
 **Baseline:** `offset=0 size=100 skew=0.5 limit=1000 policy=eager tol=0 latency=0 rebate=0.0020 take_fee=0.0030 informed=0`, that is, the base 2012 Nasdaq rebate and the take fee. Each experiment changes one factor from the baseline; G changes two.
 
 **How to read the tables.**
 
-- Profit is in dollars per simulated hour; 1 tick = $0.01. Cells are mean ± standard error across the 20 seeds. "SD net" is the standard deviation of hourly net profit across seeds, and "Mean/SD" is the mean divided by it.
+- Profit is in dollars per simulated hour; 1 tick = $0.01. Cells are mean ± standard error across the 60 seeds. "Median net" is the median hourly net profit. "P5 net" is its 5th percentile, the level that the worst 5% of hours fall below (linear interpolation between the 3rd and 4th worst of 60 hours). "SD net" is the standard deviation of hourly net profit across seeds, and "Mean/SD" is the mean divided by it.
 - Δ is the paired difference from the baseline: same seed, same market. The background is identical until the market maker's first order and then diverges, because its orders change what the background sees. Pairing therefore removes only part of the noise.
 - Markouts are the quantity-weighted mid move against the market maker after its fills, mid to mid, in ticks (positive is bad). They leave out the half-spread earned and the fees.
-- One v8 seed dominates v8's noise. In the baseline, seed 16 loses $220.85: inventory reaches 976 and the drawdown is $336. The other 19 seeds average $39.44, and the median of all 20 is $42.49. That seed enters every v8 paired difference, so v8 Δ values have standard errors near ±14 whatever the setting. Where it changes a conclusion, the text also gives the v8 difference without seed 16, computed from `runs.csv`. That is a sensitivity check, not the main result.
-- About 50 paired comparisons are made. At 2 standard errors, one or two are expected to pass by chance.
+- "Significant" means more than 2 standard errors. About 50 paired comparisons are made, so one or two are expected to pass by chance.
 - Informed flow (E and G) is the [stress test](simulator.md#stress-test-layer-informed-flow), not part of the validated simulator.
 
-**Summary.**
+### Main findings
 
-- On v6 the baseline is the best setting tested. Every one-factor change lowers mean net profit, except two that are within noise (skew 0.25, +$13.68 ± 10.12; skew 0, -$5.13 ± 14.94) and the higher rebate, which only changes the accounting.
-- v8 agrees on the direction of offset, informed flow, rebate, high skew and 200 ms latency. It disagrees on policy and small latency: on v8, patient tol 1 (+$31.51 ± 14.18) and 5 ms latency (+$34.35 ± 16.08) beat the baseline, while on v6 both lose money.
-- Most of the baseline's profit is rebate. On v6 the rebate is $61.85 of $93.21 (66%). On v8 the trading itself loses $64.27 an hour and the $90.70 rebate makes the hour profitable; without a rebate the v8 baseline loses money.
-- Wider quotes protect against informed flow. The paired cost of f = 0.8 falls from about $115 an hour at offset 0 to within noise of zero at offsets 2-3. At f = 0 and 0.4, however, wide quotes give up far more volume and rebate than they save.
-- The market maker barely changes the market: no background statistic moves by more than 2 standard errors.
+These hold on both markets; every difference named is significant on both unless the text says otherwise.
+
+1. **Quote at the touch.** Offset 0 beats offsets 1-3: wider quotes make $63-86 an hour less on v6 and $15-40 less on v8.
+2. **Most of the profit is the rebate.** At the baseline, the rebate is $65.98 of v6's $91.29. On v8 the trading itself loses $50.12 an hour, and the $89.22 rebate turns that into a $39.09 profit. Without a rebate, v6 makes $25.30 and v8 loses $50.12.
+3. **A little inventory skew is best.** Skew 0.25 beats the baseline's 0.5 on both markets (+$9.81 ± 4.62 on v6, +$30.06 ± 7.61 on v8) and has the better worst-5% hour on both. Skew 1 and 2 lose money on both. Skew 0 has a high mean on v8 but sits at the 1,000-share inventory limit, and its worst 5% of hours lose $36 (v6) and $79 (v8).
+4. **Large latency hurts.** At 50 ms and 200 ms both markets lose money compared with 0 ms: $67 and $98 an hour on v6, $18 and $60 on v8. The late quotes cross the book and pay the take fee ($24-31 an hour at 200 ms).
+5. **Informed flow costs money, and wider quotes protect against it.** At offset 0, f = 0.4 costs about $40-45 an hour and f = 0.8 about $120, and at f = 0.8 the hour loses money on both markets. The cost of f = 0.8 shrinks with the offset ($34 and $26 at offset 1), and at offset 3 informed flow even raises profit on both markets (+$9.42 ± 3.47, +$5.66 ± 2.51). The best offset therefore widens as f grows: 0 at f = 0 on both markets, and 2-3 at f = 0.8.
+6. **Being first at a price means stepping inside a wide spread.** An order with no orders ahead almost always improves the best price inside a spread of 2 ticks or more. Such levels last milliseconds, so those orders rarely fill on v6. Fills from long queues (more than 10 ahead) have the smallest markouts on both markets.
+7. **The market maker adds trades.** All trades rise by 5.8% on v6 and 4.0% on v8. Its effect on background trades and mid moves differs between the markets (see Market impact).
+
+**Open questions: where v6 and v8 disagree.**
+
+1. **Eager vs patient.** On v6, eager beats patient tol 1-3 by $47-50 an hour (more than 10 standard errors). On v8, patient tol 1 and 2 beat eager by $15.89 ± 6.66 and $18.10 ± 7.29 (2.4-2.5 standard errors), and tol 3 is level with it.
+2. **Small latency (1-20 ms).** On v6 it costs $15-45 an hour (3.4-9.4 standard errors). On v8 it has no detectable effect: the means are $5-13 higher than at 0 ms, all within 2 standard errors.
+
+**Why they differ (measured, but the cause in the order flow is not isolated).** The per-fill table below splits each fill's result into the spread earned (fill price against the mid at the fill) and the 60 s markout.
+
+- **The eager market maker's fills that joined an existing queue** earn more spread than they lose to the markout on v6 (0.64 - 0.51 = +0.13 ticks per fill), but less on v8 (0.57 - 0.67 = -0.10). So on v8, eager quoting at the touch is adversely selected, and its inventory loss is larger: -$295 against -$177 an hour.
+- **Patient quoting** keeps older quotes, which fill less often but earn more spread per fill (on v8, 0.75 ticks at tol 1 and 0.89 at tol 2, against 0.57). On v8 that raises the gross trading profit by $51-71 an hour, more than the $35-53 of rebate lost with the fills. On v6 the gross profit falls or barely changes, and the lost rebate decides.
+- **Latency** on v8 cuts the inventory loss (-$295 → -$232 an hour at 20 ms) about as much as it cuts the spread earned ($245 → $200), so net profit is flat. On v6 it cuts the spread earned ($202 → $156) without a matching cut in the inventory loss (-$177 → -$166), so it is a plain cost.
+
+In short, the less eagerly the market maker joins the queue at the touch, the more it gains on v8 and the more it loses on v6. These experiments do not show which part of v8's order flow makes joining the queue more adversely selected. v8's main change is that an order replace is modelled as one order moving, and a same-price move loses queue priority. Separating those parts would need runs that switch each on and off, which needs simulator (C++) changes.
+
+**Per-fill economics, policy and latency: spread earned (fill price vs mid at fill) and 60 s markout, ticks per fill, passive fills split by orders ahead when placed; gross profit split into spread earned and inventory profit ($ per hour)**
+
+| Setting | 0-ahead share v6 | 0-ahead share v8 | Spread - markout, 0 ahead v6 | Spread - markout, 0 ahead v8 | Spread, 1+ ahead v6 | Spread, 1+ ahead v8 | Markout 60 s, 1+ ahead v6 | Markout 60 s, 1+ ahead v8 | Spread - markout, 1+ ahead v6 | Spread - markout, 1+ ahead v8 | Taker share v6 | Taker share v8 | Spread earned $ v6 | Spread earned $ v8 | Inventory profit $ v6 | Inventory profit $ v8 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| eager (baseline) | 22.8% | 25.4% | -0.102 | -0.079 | 0.640 | 0.570 | 0.511 | 0.668 | +0.129 | -0.098 | 0.0% | 0.0% | 202.39 ± 7.60 | 245.14 ± 5.62 | -177.08 ± 8.54 | -295.26 ± 11.03 |
+| patient tol 1 | 26.1% | 24.1% | -0.071 | +0.032 | 0.904 | 0.752 | 0.846 | 0.740 | +0.058 | +0.012 | 0.0% | 0.0% | 161.28 ± 7.38 | 198.43 ± 5.26 | -157.88 ± 8.77 | -197.70 ± 6.97 |
+| patient tol 2 | 26.5% | 23.4% | +0.000 | +0.028 | 1.119 | 0.887 | 0.919 | 0.715 | +0.200 | +0.172 | 0.0% | 0.0% | 141.73 ± 6.51 | 154.67 ± 4.93 | -125.05 ± 7.44 | -133.87 ± 5.94 |
+| patient tol 3 | 25.8% | 23.3% | +0.252 | +0.001 | 1.272 | 1.019 | 1.017 | 0.850 | +0.255 | +0.169 | 0.0% | 0.0% | 134.22 ± 6.15 | 121.08 ± 3.80 | -111.74 ± 6.74 | -104.31 ± 4.55 |
+| latency 1 ms | 23.7% | 25.9% | -0.061 | -0.105 | 0.623 | 0.566 | 0.521 | 0.613 | +0.102 | -0.048 | 0.2% | 0.2% | 187.47 ± 5.99 | 241.94 ± 4.24 | -174.66 ± 7.63 | -278.67 ± 7.30 |
+| latency 5 ms | 22.8% | 24.8% | -0.196 | -0.174 | 0.605 | 0.553 | 0.473 | 0.606 | +0.132 | -0.053 | 1.2% | 0.9% | 171.36 ± 5.04 | 216.95 ± 4.13 | -159.97 ± 6.37 | -252.92 ± 14.74 |
+| latency 20 ms | 20.8% | 22.8% | +0.005 | -0.085 | 0.584 | 0.543 | 0.564 | 0.598 | +0.020 | -0.055 | 4.3% | 3.2% | 156.45 ± 5.15 | 199.82 ± 3.82 | -165.56 ± 9.02 | -231.50 ± 7.24 |
+| latency 50 ms | 19.2% | 19.7% | -0.168 | -0.142 | 0.572 | 0.537 | 0.573 | 0.576 | -0.002 | -0.040 | 8.6% | 7.6% | 142.50 ± 4.31 | 181.58 ± 3.57 | -170.04 ± 8.12 | -229.43 ± 6.98 |
+
+**What changed from 20 to 60 seeds.** The verdicts were recomputed on seeds 1-20 and on seeds 1-60 with the same rules: the best setting by mean, more than 2 standard errors, and v6/v8 agreement.
+
+- A: on v8, offsets 1-3 are now significantly worse than offset 0 (they were within noise), so the markets now agree. The same holds for offsets 1-3 at every f in G.
+- B: patient tol 2 is now significantly better than eager on v8. It is v8's best by mean, within noise of tol 1.
+- C: skew 0.25 is now significantly better than 0.5 on v6, so the markets agree. Skew 1 is now significantly worse on v8 (agree). On v8, skew 0's lead over 0.25 is now within noise.
+- D: on v8, 5 ms is no longer significantly better than 0 ms (+$6.60 ± 14.44), so the small-latency disagreement weakens from "v8 gains" to "v8 shows no effect". 50 ms is now significantly worse on v8, so the markets agree that 50 ms and up hurts. v8's best by mean is now 1 ms, within noise of 0 ms.
+- G: the cost of f = 0.4 is now significant on v8 at offsets 1 and 2. The cost of f = 0.8 at offset 2 is now significant on v6 (-$11.14 ± 4.00). The gain from f = 0.8 at offset 3 is now significant on both markets (it was v6 only). On v8 the best offset at f = 0 (offset 0) and at f = 0.4 (offset 1) now leads the runner-up by more than 2 standard errors.
+- Fills: informed flow now significantly reduces fills on both markets (f = 0.4 and 0.8). Skew 0.25 now significantly adds fills on v8, and skew 1 significantly removes them on v6. On v8, 5 ms and 20 ms latency now significantly remove fills and 200 ms adds them. On v6, the extra fills at 50 ms and at skew 0 are now within noise.
+- Market impact: the rise in all trades is now significant on both markets, the fall in background trades on v8, and the rise in mid moves on v6. The 20-seed conclusion, "no background statistic moves by more than 2 standard errors", no longer holds.
+- Unchanged: the best setting on v6 in every experiment, every informed-flow verdict at offset 0, the rebate verdicts, eager's lead on v6, and 200 ms latency hurting on both markets.
 
 ### A. Quote offset
 
-**Best setting:** offset 0 on v6 ($93.21 ± 4.34). Every wider offset makes $69-83 less, more than 10 standard errors. On v8, offset 0 also has the highest mean ($26.42), but offset 1 ($23.04) is within noise of it (Δ -$3.39 ± 13.77). Without seed 16 the gap is -$16.10 ± 5.57, about 3 standard errors, so the two markets agree on the direction. Offset 1 has the better Mean/SD on v8 (1.45 against 0.43).
+**Best setting:** offset 0 on both markets. Offsets 1-3 make $63-86 less on v6 (more than 14 standard errors) and $15-40 less on v8 (2.4-6.4 standard errors).
 
-Wider quotes trade far less (334 → 8 fills an hour on v6) and earn more per share (0.31 → 0.95 ticks), but not enough to make up for the lost volume. Markouts rise with the offset (1 s: 0.47 → 2.66 ticks on v6), because a quote 3 ticks away fills only when the price runs through it. Rebates are 66%, 68%, 26% and 15% of net profit at offsets 0-3 on v6, and 343%, 58%, 36% and 21% on v8.
+On v8, offset 1 has the better Mean/SD (1.89 against 0.86) and the better worst-5% hour ($3.47 against -$6.06), but a median half as high ($24.80 against $50.63). Wider quotes trade far less (356 → 8 fills an hour on v6) and earn more per share (0.28 → 0.68 ticks on v6), but not enough to make up for the lost volume. Markouts rise with the offset (1 s: 0.51 → 2.61 ticks on v6), because a quote 3 ticks away fills only when the price runs through it. Rebates are 72%, 56%, 34% and 28% of net profit at offsets 0-3 on v6. On v8 they are 228%, 56% and 44% at offsets 0-2, and offset 3 loses money.
 
 **A. Quote offset: profit per hour ($)**
 
-| Setting | Net v6 | Net v8 | Δ net v6 | Δ net v8 | Gross v6 | Gross v8 | Rebates v6 | Rebates v8 | Fees v6 | Fees v8 | SD net v6 | SD net v8 | Mean/SD v6 | Mean/SD v8 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| offset 0 (baseline) | 93.21 ± 4.34 | 26.42 ± 13.88 | 0 | 0 | 31.37 ± 3.92 | -64.27 ± 15.00 | 61.85 ± 2.27 | 90.70 ± 2.69 | 0.00 ± 0.00 | 0.00 ± 0.00 | 19.41 | 62.08 | 4.80 | 0.43 |
-| offset 1 | 24.50 ± 3.56 | 23.04 ± 3.54 | -68.72 ± 6.72 | -3.39 ± 13.77 | 7.74 ± 3.70 | 9.60 ± 3.68 | 16.75 ± 0.96 | 13.44 ± 0.75 | 0.00 ± 0.00 | 0.00 ± 0.00 | 15.94 | 15.85 | 1.54 | 1.45 |
-| offset 2 | 17.32 ± 5.01 | 5.83 ± 2.21 | -75.89 ± 6.48 | -20.60 ± 13.73 | 12.74 ± 4.86 | 3.70 ± 2.19 | 4.59 ± 0.57 | 2.12 ± 0.19 | 0.00 ± 0.00 | 0.00 ± 0.00 | 22.39 | 9.87 | 0.77 | 0.59 |
-| offset 3 | 9.92 ± 3.18 | 3.70 ± 2.73 | -83.30 ± 5.22 | -22.73 ± 15.01 | 8.40 ± 3.07 | 2.93 ± 2.69 | 1.51 ± 0.24 | 0.77 ± 0.11 | 0.00 ± 0.00 | 0.00 ± 0.00 | 14.22 | 12.22 | 0.70 | 0.30 |
+| Setting | Net v6 | Net v8 | Δ net v6 | Δ net v8 | Median net v6 | Median net v8 | P5 net v6 | P5 net v8 | Gross v6 | Gross v8 | Rebates v6 | Rebates v8 | Fees v6 | Fees v8 | SD net v6 | SD net v8 | Mean/SD v6 | Mean/SD v8 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| offset 0 (baseline) | 91.29 ± 3.07 | 39.09 ± 5.90 | 0 | 0 | 89.55 | 50.63 | 56.91 | -6.06 | 25.30 ± 2.75 | -50.12 ± 6.59 | 65.98 ± 1.74 | 89.22 ± 1.78 | 0.00 ± 0.00 | 0.00 ± 0.00 | 23.74 | 45.70 | 3.84 | 0.86 |
+| offset 1 | 28.20 ± 2.71 | 24.58 ± 1.68 | -63.09 ± 4.32 | -14.51 ± 5.94 | 27.69 | 24.80 | -1.61 | 3.47 | 12.27 ± 2.66 | 10.82 ± 1.66 | 15.93 ± 0.57 | 13.76 ± 0.45 | 0.00 ± 0.00 | 0.00 ± 0.00 | 20.97 | 13.00 | 1.34 | 1.89 |
+| offset 2 | 14.04 ± 2.70 | 5.15 ± 1.60 | -77.25 ± 3.95 | -33.95 ± 5.94 | 13.68 | 5.52 | -14.29 | -12.24 | 9.32 ± 2.62 | 2.87 ± 1.55 | 4.72 ± 0.28 | 2.28 ± 0.15 | 0.00 ± 0.00 | 0.00 ± 0.00 | 20.89 | 12.41 | 0.67 | 0.41 |
+| offset 3 | 5.72 ± 1.71 | -1.22 ± 1.80 | -85.56 ± 3.41 | -40.32 ± 6.26 | 3.91 | 0.00 | -10.94 | -28.24 | 4.10 ± 1.69 | -2.05 ± 1.81 | 1.62 ± 0.15 | 0.82 ± 0.06 | 0.00 ± 0.00 | 0.00 ± 0.00 | 13.22 | 13.96 | 0.43 | -0.09 |
 
 **A. Quote offset: activity**
 
 | Setting | Fills/h v6 | Fills/h v8 | Δ fills v6 | Δ fills v8 | Shares v6 | Shares v8 | Net/share $ v6 | Net/share $ v8 | Net/share ticks v6 | Net/share ticks v8 |
 |---|---|---|---|---|---|---|---|---|---|---|
-| offset 0 (baseline) | 333.8 ± 12.3 | 494.3 ± 14.8 | 0 | 0 | 30,924 ± 1,134 | 45,348 ± 1,346 | 0.00305 ± 0.00014 | 0.00065 ± 0.00030 | 0.305 ± 0.014 | 0.065 ± 0.030 |
-| offset 1 | 87.0 ± 5.1 | 71.0 ± 4.1 | -246.8 ± 11.2 | -423.3 ± 16.5 | 8,376 ± 478 | 6,721 ± 373 | 0.00313 ± 0.00045 | 0.00367 ± 0.00051 | 0.313 ± 0.045 | 0.367 ± 0.051 |
-| offset 2 | 23.6 ± 3.0 | 10.9 ± 1.0 | -310.2 ± 11.2 | -483.4 ± 14.8 | 2,293 ± 286 | 1,061 ± 96 | 0.00753 ± 0.00272 | 0.00610 ± 0.00186 | 0.753 ± 0.272 | 0.610 ± 0.186 |
-| offset 3 | 7.7 ± 1.2 | 3.9 ± 0.6 | -326.1 ± 12.2 | -490.4 ± 14.7 | 757 ± 120 | 383 ± 54 | 0.00953 ± 0.00662 | -0.00047 ± 0.01015 | 0.953 ± 0.662 | -0.047 ± 1.015 |
+| offset 0 (baseline) | 356.2 ± 9.3 | 486.5 ± 9.8 | 0 | 0 | 32,992 ± 871 | 44,608 ± 892 | 0.00281 ± 0.00008 | 0.00094 ± 0.00013 | 0.281 ± 0.008 | 0.094 ± 0.013 |
+| offset 1 | 82.8 ± 2.9 | 72.6 ± 2.5 | -273.4 ± 9.8 | -413.9 ± 10.0 | 7,966 ± 284 | 6,880 ± 227 | 0.00366 ± 0.00031 | 0.00374 ± 0.00023 | 0.366 ± 0.031 | 0.374 ± 0.023 |
+| offset 2 | 24.2 ± 1.5 | 11.7 ± 0.7 | -332.0 ± 9.3 | -474.8 ± 9.8 | 2,360 ± 141 | 1,138 ± 73 | 0.00590 ± 0.00115 | 0.00348 ± 0.00133 | 0.590 ± 0.115 | 0.348 ± 0.133 |
+| offset 3 | 8.2 ± 0.8 | 4.2 ± 0.3 | -347.9 ± 9.3 | -482.3 ± 9.7 | 812 ± 77 | 412 ± 30 | 0.00679 ± 0.00257 | -0.00567 ± 0.00526 | 0.679 ± 0.257 | -0.567 ± 0.526 |
 
 **A. Quote offset: markouts (ticks, + = against the market maker) and risk**
 
 | Setting | Markout 1 s v6 | Markout 1 s v8 | Markout 10 s v6 | Markout 10 s v8 | Markout 60 s v6 | Markout 60 s v8 | Max \|inv\| v6 | Max \|inv\| v8 | Max drawdown $ v6 | Max drawdown $ v8 |
 |---|---|---|---|---|---|---|---|---|---|---|
-| offset 0 (baseline) | 0.465 ± 0.022 | 0.616 ± 0.015 | 0.479 ± 0.022 | 0.672 ± 0.031 | 0.498 ± 0.023 | 0.682 ± 0.030 | 353 ± 12 | 368 ± 34 | 13.99 ± 1.09 | 46.93 ± 15.90 |
-| offset 1 | 1.130 ± 0.053 | 1.021 ± 0.047 | 1.191 ± 0.062 | 1.111 ± 0.055 | 1.135 ± 0.044 | 1.031 ± 0.071 | 268 ± 15 | 210 ± 8 | 14.05 ± 1.92 | 10.87 ± 2.05 |
-| offset 2 | 1.679 ± 0.175 | 1.932 ± 0.104 | 1.675 ± 0.151 | 1.826 ± 0.134 | 1.638 ± 0.171 | 1.825 ± 0.220 | 203 ± 12 | 140 ± 12 | 11.23 ± 1.14 | 7.18 ± 1.08 |
-| offset 3 | 2.663 ± 0.217 | 2.835 ± 0.298 | 2.524 ± 0.262 | 2.861 ± 0.363 | 2.288 ± 0.275 | 3.088 ± 0.622 | 133 ± 15 | 136 ± 18 | 9.92 ± 1.67 | 12.16 ± 1.93 |
+| offset 0 (baseline) | 0.506 ± 0.013 | 0.594 ± 0.010 | 0.507 ± 0.014 | 0.645 ± 0.015 | 0.535 ± 0.015 | 0.649 ± 0.014 | 359 ± 7 | 345 ± 14 | 16.53 ± 1.31 | 33.52 ± 5.93 |
+| offset 1 | 1.091 ± 0.029 | 1.051 ± 0.022 | 1.100 ± 0.034 | 1.077 ± 0.028 | 1.102 ± 0.030 | 1.044 ± 0.032 | 268 ± 12 | 216 ± 5 | 12.59 ± 1.03 | 10.89 ± 0.92 |
+| offset 2 | 1.877 ± 0.074 | 1.843 ± 0.062 | 1.859 ± 0.087 | 1.875 ± 0.089 | 1.824 ± 0.084 | 1.870 ± 0.111 | 199 ± 10 | 146 ± 7 | 11.87 ± 0.96 | 9.02 ± 0.91 |
+| offset 3 | 2.606 ± 0.110 | 2.904 ± 0.146 | 2.524 ± 0.140 | 3.156 ± 0.205 | 2.403 ± 0.144 | 3.201 ± 0.268 | 146 ± 10 | 143 ± 10 | 11.33 ± 1.42 | 13.85 ± 1.62 |
 
 ### B. Policy
 
 `policy=patient tol=t` keeps a quote that is up to t ticks worse than its target instead of replacing it.
 
-**Best setting:** eager on v6. Patient tol 1-3 make $45-54 less, 7-8 standard errors. On v8, patient tol 1 is best ($57.94; Δ +$31.51 ± 14.18, 2.2 standard errors; without seed 16, +$19.32 ± 7.63), with tol 2 close behind (+$30.12 ± 16.32). **v6 and v8 disagree.** On both markets the patient policy cuts fills by 40-70% and raises the 1 s markout (v6: 0.47 → 0.78-0.94 ticks). On v8, eager quoting loses more on trading than patient does (gross -$64.27 against +$2.75 at tol 1).
+**Best setting:** eager on v6, where patient tol 1-3 make $47-50 less (10-12 standard errors). On v8, patient tol 2 is best ($57.20; Δ +$18.10 ± 7.29), with tol 1 within noise of it (+$15.89 ± 6.66). **v6 and v8 disagree** (see Open questions).
 
-With latency 0, the patient policy never crossed the book, so fees are $0 throughout B. In these experiments, taker fills come only from latency (D). Rebates are 76%, 66% and 53% of net profit for tol 1-3 on v6, and 95%, 66% and 63% on v8.
+The worst-5% hour shows the same split. On v8, patient's worst-5% hours are profitable ($10-17) while eager's are not (-$6.06); on v6, eager's ($56.91) beat patient's (-$19.51 to $2.48). On both markets the patient policy cuts fills by 40-70% and raises the 1 s markout (v6: 0.51 → 0.82-0.97 ticks).
+
+With latency 0, the patient policy never crossed the book, so fees are $0 throughout B. In these experiments, taker fills come only from latency (D). Rebates are 92%, 61% and 50% of net profit for tol 1-3 on v6, and 99%, 64% and 60% on v8.
 
 **B. Policy: profit per hour ($)**
 
-| Setting | Net v6 | Net v8 | Δ net v6 | Δ net v8 | Gross v6 | Gross v8 | Rebates v6 | Rebates v8 | Fees v6 | Fees v8 | SD net v6 | SD net v8 | Mean/SD v6 | Mean/SD v8 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| eager (baseline) | 93.21 ± 4.34 | 26.42 ± 13.88 | 0 | 0 | 31.37 ± 3.92 | -64.27 ± 15.00 | 61.85 ± 2.27 | 90.70 ± 2.69 | 0.00 ± 0.00 | 0.00 ± 0.00 | 19.41 | 62.08 | 4.80 | 0.43 |
-| patient tol 1 | 48.01 ± 6.06 | 57.94 ± 5.90 | -45.20 ± 6.00 | 31.51 ± 14.18 | 11.55 ± 5.56 | 2.75 ± 6.50 | 36.46 ± 2.14 | 55.19 ± 2.38 | 0.00 ± 0.00 | 0.00 ± 0.00 | 27.11 | 26.40 | 1.77 | 2.19 |
-| patient tol 2 | 39.07 ± 6.86 | 56.55 ± 4.34 | -54.14 ± 6.43 | 30.12 ± 16.32 | 13.38 ± 7.10 | 19.37 ± 4.11 | 25.70 ± 1.58 | 37.18 ± 2.00 | 0.00 ± 0.00 | 0.00 ± 0.00 | 30.68 | 19.43 | 1.27 | 2.91 |
-| patient tol 3 | 40.93 ± 5.86 | 42.13 ± 5.91 | -52.28 ± 7.75 | 15.70 ± 13.95 | 19.36 ± 5.87 | 15.62 ± 5.24 | 21.57 ± 1.43 | 26.51 ± 1.55 | 0.00 ± 0.00 | 0.00 ± 0.00 | 26.22 | 26.43 | 1.56 | 1.59 |
+| Setting | Net v6 | Net v8 | Δ net v6 | Δ net v8 | Median net v6 | Median net v8 | P5 net v6 | P5 net v8 | Gross v6 | Gross v8 | Rebates v6 | Rebates v8 | Fees v6 | Fees v8 | SD net v6 | SD net v8 | Mean/SD v6 | Mean/SD v8 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| eager (baseline) | 91.29 ± 3.07 | 39.09 ± 5.90 | 0 | 0 | 89.55 | 50.63 | 56.91 | -6.06 | 25.30 ± 2.75 | -50.12 ± 6.59 | 65.98 ± 1.74 | 89.22 ± 1.78 | 0.00 ± 0.00 | 0.00 ± 0.00 | 23.74 | 45.70 | 3.84 | 0.86 |
+| patient tol 1 | 40.93 ± 4.10 | 54.99 ± 3.27 | -50.36 ± 4.44 | 15.89 ± 6.66 | 42.70 | 54.94 | -9.42 | 10.03 | 3.40 ± 4.01 | 0.73 ± 3.33 | 37.53 ± 1.48 | 54.26 ± 1.37 | 0.00 ± 0.00 | 0.00 ± 0.00 | 31.77 | 25.32 | 1.29 | 2.17 |
+| patient tol 2 | 43.31 ± 4.51 | 57.20 ± 3.39 | -47.98 ± 4.78 | 18.10 ± 7.29 | 44.31 | 59.80 | -19.51 | 17.27 | 16.68 ± 4.23 | 20.81 ± 3.24 | 26.63 ± 1.08 | 36.39 ± 1.10 | 0.00 ± 0.00 | 0.00 ± 0.00 | 34.90 | 26.28 | 1.24 | 2.18 |
+| patient tol 3 | 44.58 ± 3.59 | 41.96 ± 2.91 | -46.71 ± 3.85 | 2.86 ± 6.21 | 44.13 | 40.21 | 2.48 | 9.85 | 22.48 ± 3.55 | 16.77 ± 2.79 | 22.10 ± 0.84 | 25.19 ± 0.75 | 0.00 ± 0.00 | 0.00 ± 0.00 | 27.83 | 22.56 | 1.60 | 1.86 |
 
 **B. Policy: activity**
 
 | Setting | Fills/h v6 | Fills/h v8 | Δ fills v6 | Δ fills v8 | Shares v6 | Shares v8 | Net/share $ v6 | Net/share $ v8 | Net/share ticks v6 | Net/share ticks v8 |
 |---|---|---|---|---|---|---|---|---|---|---|
-| eager (baseline) | 333.8 ± 12.3 | 494.3 ± 14.8 | 0 | 0 | 30,924 ± 1,134 | 45,348 ± 1,346 | 0.00305 ± 0.00014 | 0.00065 ± 0.00030 | 0.305 ± 0.014 | 0.065 ± 0.030 |
-| patient tol 1 | 196.8 ± 11.4 | 302.4 ± 12.6 | -137.0 ± 16.0 | -191.9 ± 19.1 | 18,230 ± 1,072 | 27,594 ± 1,190 | 0.00271 ± 0.00030 | 0.00220 ± 0.00024 | 0.271 ± 0.030 | 0.220 ± 0.024 |
-| patient tol 2 | 137.6 ± 8.7 | 203.6 ± 10.9 | -196.2 ± 12.1 | -290.8 ± 16.3 | 12,848 ± 791 | 18,589 ± 998 | 0.00328 ± 0.00051 | 0.00318 ± 0.00027 | 0.328 ± 0.051 | 0.318 ± 0.027 |
-| patient tol 3 | 115.3 ± 7.7 | 145.1 ± 8.2 | -218.4 ± 16.0 | -349.2 ± 19.3 | 10,784 ± 716 | 13,253 ± 773 | 0.00397 ± 0.00059 | 0.00315 ± 0.00037 | 0.397 ± 0.059 | 0.315 ± 0.037 |
+| eager (baseline) | 356.2 ± 9.3 | 486.5 ± 9.8 | 0 | 0 | 32,992 ± 871 | 44,608 ± 892 | 0.00281 ± 0.00008 | 0.00094 ± 0.00013 | 0.281 ± 0.008 | 0.094 ± 0.013 |
+| patient tol 1 | 201.8 ± 7.9 | 297.0 ± 7.5 | -154.3 ± 10.9 | -189.5 ± 12.4 | 18,766 ± 741 | 27,130 ± 685 | 0.00229 ± 0.00020 | 0.00208 ± 0.00013 | 0.229 ± 0.020 | 0.208 ± 0.013 |
+| patient tol 2 | 143.2 ± 5.9 | 199.4 ± 6.0 | -213.0 ± 10.7 | -287.1 ± 11.3 | 13,314 ± 542 | 18,196 ± 548 | 0.00330 ± 0.00030 | 0.00324 ± 0.00019 | 0.330 ± 0.030 | 0.324 ± 0.019 |
+| patient tol 3 | 118.8 ± 4.6 | 138.0 ± 4.1 | -237.3 ± 10.7 | -348.4 ± 10.6 | 11,048 ± 421 | 12,595 ± 377 | 0.00423 ± 0.00033 | 0.00341 ± 0.00022 | 0.423 ± 0.033 | 0.341 ± 0.022 |
 
 **B. Policy: markouts (ticks, + = against the market maker) and risk**
 
 | Setting | Markout 1 s v6 | Markout 1 s v8 | Markout 10 s v6 | Markout 10 s v8 | Markout 60 s v6 | Markout 60 s v8 | Max \|inv\| v6 | Max \|inv\| v8 | Max drawdown $ v6 | Max drawdown $ v8 |
 |---|---|---|---|---|---|---|---|---|---|---|
-| eager (baseline) | 0.465 ± 0.022 | 0.616 ± 0.015 | 0.479 ± 0.022 | 0.672 ± 0.031 | 0.498 ± 0.023 | 0.682 ± 0.030 | 353 ± 12 | 368 ± 34 | 13.99 ± 1.09 | 46.93 ± 15.90 |
-| patient tol 1 | 0.784 ± 0.032 | 0.700 ± 0.033 | 0.785 ± 0.027 | 0.684 ± 0.029 | 0.745 ± 0.025 | 0.703 ± 0.033 | 319 ± 9 | 339 ± 13 | 17.33 ± 2.47 | 17.85 ± 1.91 |
-| patient tol 2 | 0.916 ± 0.050 | 0.724 ± 0.027 | 0.899 ± 0.054 | 0.741 ± 0.031 | 0.872 ± 0.067 | 0.736 ± 0.033 | 337 ± 17 | 321 ± 14 | 20.45 ± 3.99 | 19.89 ± 4.35 |
-| patient tol 3 | 0.938 ± 0.048 | 0.835 ± 0.049 | 0.957 ± 0.060 | 0.872 ± 0.068 | 0.973 ± 0.080 | 0.886 ± 0.069 | 331 ± 22 | 333 ± 11 | 19.65 ± 4.39 | 21.60 ± 3.13 |
+| eager (baseline) | 0.506 ± 0.013 | 0.594 ± 0.010 | 0.507 ± 0.014 | 0.645 ± 0.015 | 0.535 ± 0.015 | 0.649 ± 0.014 | 359 ± 7 | 345 ± 14 | 16.53 ± 1.31 | 33.52 ± 5.93 |
+| patient tol 1 | 0.821 ± 0.022 | 0.696 ± 0.014 | 0.831 ± 0.024 | 0.704 ± 0.017 | 0.829 ± 0.022 | 0.719 ± 0.017 | 337 ± 7 | 325 ± 6 | 22.33 ± 2.28 | 18.27 ± 1.11 |
+| patient tol 2 | 0.939 ± 0.026 | 0.723 ± 0.013 | 0.912 ± 0.033 | 0.727 ± 0.018 | 0.891 ± 0.038 | 0.716 ± 0.020 | 338 ± 10 | 309 ± 7 | 21.66 ± 2.48 | 17.59 ± 2.13 |
+| patient tol 3 | 0.974 ± 0.030 | 0.796 ± 0.023 | 0.955 ± 0.039 | 0.818 ± 0.028 | 0.951 ± 0.039 | 0.838 ± 0.034 | 339 ± 11 | 320 ± 7 | 21.81 ± 2.08 | 18.95 ± 1.40 |
 
 ### C. Inventory skew
 
 `skew=s` shifts both quotes by round(s × inventory / size) ticks against the inventory.
 
-**Best setting:** on v6, skew 0.25 has the highest mean ($106.90), but its Δ of +$13.68 ± 10.12 is within noise, and so is skew 0's. Skew 1 (-$35.70 ± 7.61) and skew 2 (-$86.59 ± 16.51) are clearly worse. The baseline (0.5) has the best Mean/SD (4.80) and the smallest drawdown. On v8, less skew is better: skew 0 makes $98.82 (Δ +$72.40 ± 21.03, 3.4 standard errors), skew 0.25 makes $64.64 (+$38.21 ± 15.47; without seed 16, +$24.21 ± 6.94), and skew 2 is worse (-$47.10 ± 18.16). The markets agree that skew 1 and above hurts; v8 rewards low skew much more than v6.
+**Best setting:** skew 0.25 on v6 ($101.10; Δ +$9.81 ± 4.62). On v8, skew 0 has the highest mean ($84.61; Δ +$45.52 ± 13.12), with skew 0.25 within noise of it ($69.16; Δ +$30.06 ± 7.61). Skew 1 and 2 are significantly worse on both markets. The markets agree that 0.25 beats 0.5 and that 1 and above hurts.
 
-Skew 0 is not free. Inventory reaches the 1,000-share limit in every seed on both markets, and the maximum drawdown is $80-83 against $14-47 at the baseline. The extra profit is pay for holding inventory risk. Higher skew raises markouts (v6 1 s: 0.47 → 0.81 at skew 2). On v6, rebates are more than the whole net profit from skew 1 up, because the trading profit turns negative.
+Skew 0 is not free. Inventory sits at the 1,000-share limit (max |inventory| 998 and 1,000), the maximum drawdown is $79-89 against $17-34 at the baseline, and its worst 5% of hours lose $35.58 (v6) and $78.57 (v8). Skew 0.25 has the best worst-5% hour on both markets ($58.05 and $28.18). Higher skew raises markouts (v6 1 s: 0.51 → 0.84 at skew 2). Rebates are 68% (v6) and 144% (v8) of net profit at skew 0.25. From skew 1 up they are more than the whole net profit on both markets, because the trading profit turns negative.
 
 **C. Inventory skew: profit per hour ($)**
 
-| Setting | Net v6 | Net v8 | Δ net v6 | Δ net v8 | Gross v6 | Gross v8 | Rebates v6 | Rebates v8 | Fees v6 | Fees v8 | SD net v6 | SD net v8 | Mean/SD v6 | Mean/SD v8 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| skew 0 | 88.08 ± 14.19 | 98.82 ± 17.40 | -5.13 ± 14.94 | 72.40 ± 21.03 | 17.56 ± 15.76 | -3.39 ± 17.60 | 70.52 ± 3.27 | 102.21 ± 3.46 | 0.00 ± 0.00 | 0.00 ± 0.00 | 63.45 | 77.80 | 1.39 | 1.27 |
-| skew 0.25 | 106.90 ± 9.62 | 64.64 ± 5.88 | 13.68 ± 10.12 | 38.21 ± 15.47 | 40.14 ± 9.83 | -33.24 ± 8.06 | 66.75 ± 2.38 | 97.88 ± 3.63 | 0.00 ± 0.00 | 0.00 ± 0.00 | 43.01 | 26.29 | 2.49 | 2.46 |
-| skew 0.5 (baseline) | 93.21 ± 4.34 | 26.42 ± 13.88 | 0 | 0 | 31.37 ± 3.92 | -64.27 ± 15.00 | 61.85 ± 2.27 | 90.70 ± 2.69 | 0.00 ± 0.00 | 0.00 ± 0.00 | 19.41 | 62.08 | 4.80 | 0.43 |
-| skew 1 | 57.52 ± 5.38 | 15.17 ± 7.58 | -35.70 ± 7.61 | -11.25 ± 17.25 | -4.45 ± 6.36 | -69.80 ± 9.01 | 61.97 ± 3.52 | 84.97 ± 3.59 | 0.00 ± 0.00 | 0.00 ± 0.00 | 24.04 | 33.90 | 2.39 | 0.45 |
-| skew 2 | 6.63 ± 15.23 | -20.68 ± 9.39 | -86.59 ± 16.51 | -47.10 ± 18.16 | -47.82 ± 15.46 | -98.81 ± 11.55 | 54.45 ± 3.47 | 78.14 ± 3.07 | 0.00 ± 0.00 | 0.00 ± 0.00 | 68.09 | 42.00 | 0.10 | -0.49 |
+| Setting | Net v6 | Net v8 | Δ net v6 | Δ net v8 | Median net v6 | Median net v8 | P5 net v6 | P5 net v8 | Gross v6 | Gross v8 | Rebates v6 | Rebates v8 | Fees v6 | Fees v8 | SD net v6 | SD net v8 | Mean/SD v6 | Mean/SD v8 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| skew 0 | 93.34 ± 10.06 | 84.61 ± 11.87 | 2.05 ± 10.38 | 45.52 ± 13.12 | 103.81 | 93.46 | -35.58 | -78.57 | 23.85 ± 9.83 | -17.51 ± 12.25 | 69.48 ± 1.85 | 102.13 ± 1.95 | 0.00 ± 0.00 | 0.00 ± 0.00 | 77.93 | 91.92 | 1.20 | 0.92 |
+| skew 0.25 | 101.10 ± 3.88 | 69.16 ± 3.77 | 9.81 ± 4.62 | 30.06 ± 7.61 | 101.32 | 65.54 | 58.05 | 28.18 | 32.64 ± 3.98 | -30.11 ± 4.23 | 68.45 ± 1.63 | 99.26 ± 1.83 | 0.00 ± 0.00 | 0.00 ± 0.00 | 30.08 | 29.24 | 3.36 | 2.37 |
+| skew 0.5 (baseline) | 91.29 ± 3.07 | 39.09 ± 5.90 | 0 | 0 | 89.55 | 50.63 | 56.91 | -6.06 | 25.30 ± 2.75 | -50.12 ± 6.59 | 65.98 ± 1.74 | 89.22 ± 1.78 | 0.00 ± 0.00 | 0.00 ± 0.00 | 23.74 | 45.70 | 3.84 | 0.86 |
+| skew 1 | 57.19 ± 4.24 | 7.51 ± 5.00 | -34.10 ± 4.52 | -31.59 ± 8.73 | 54.70 | 13.44 | 13.13 | -59.56 | -4.18 ± 4.39 | -78.97 ± 5.58 | 61.37 ± 1.76 | 86.48 ± 1.89 | 0.00 ± 0.00 | 0.00 ± 0.00 | 32.81 | 38.72 | 1.74 | 0.19 |
+| skew 2 | -5.59 ± 8.30 | -21.13 ± 5.93 | -96.88 ± 8.95 | -60.23 ± 8.30 | 6.74 | -13.54 | -127.01 | -96.17 | -60.12 ± 8.89 | -97.28 ± 6.87 | 54.52 ± 1.85 | 76.15 ± 1.62 | 0.00 ± 0.00 | 0.00 ± 0.00 | 64.33 | 45.93 | -0.09 | -0.46 |
 
 **C. Inventory skew: activity**
 
 | Setting | Fills/h v6 | Fills/h v8 | Δ fills v6 | Δ fills v8 | Shares v6 | Shares v8 | Net/share $ v6 | Net/share $ v8 | Net/share ticks v6 | Net/share ticks v8 |
 |---|---|---|---|---|---|---|---|---|---|---|
-| skew 0 | 386.6 ± 17.5 | 558.3 ± 18.8 | 52.8 ± 17.8 | 64.0 ± 20.6 | 35,262 ± 1,636 | 51,107 ± 1,728 | 0.00272 ± 0.00045 | 0.00197 ± 0.00032 | 0.272 ± 0.045 | 0.197 ± 0.032 |
-| skew 0.25 | 360.4 ± 12.7 | 531.6 ± 19.9 | 26.6 ± 18.7 | 37.4 ± 24.2 | 33,377 ± 1,190 | 48,938 ± 1,813 | 0.00327 ± 0.00033 | 0.00140 ± 0.00016 | 0.327 ± 0.033 | 0.140 ± 0.016 |
-| skew 0.5 (baseline) | 333.8 ± 12.3 | 494.3 ± 14.8 | 0 | 0 | 30,924 ± 1,134 | 45,348 ± 1,346 | 0.00305 ± 0.00014 | 0.00065 ± 0.00030 | 0.305 ± 0.014 | 0.065 ± 0.030 |
-| skew 1 | 335.3 ± 19.1 | 458.1 ± 19.2 | 1.5 ± 21.9 | -36.2 ± 27.2 | 30,985 ± 1,759 | 42,484 ± 1,797 | 0.00194 ± 0.00020 | 0.00040 ± 0.00018 | 0.194 ± 0.020 | 0.040 ± 0.018 |
-| skew 2 | 293.9 ± 18.8 | 424.2 ± 16.8 | -39.9 ± 18.3 | -70.0 ± 26.5 | 27,223 ± 1,735 | 39,068 ± 1,537 | 0.00018 ± 0.00068 | -0.00044 ± 0.00021 | 0.018 ± 0.068 | -0.044 ± 0.021 |
+| skew 0 | 380.2 ± 10.0 | 561.4 ± 10.7 | 24.0 ± 13.5 | 74.9 ± 11.1 | 34,741 ± 924 | 51,064 ± 977 | 0.00270 ± 0.00028 | 0.00173 ± 0.00024 | 0.270 ± 0.028 | 0.173 ± 0.024 |
+| skew 0.25 | 371.1 ± 8.7 | 539.8 ± 10.0 | 14.9 ± 12.9 | 53.3 ± 12.9 | 34,227 ± 814 | 49,631 ± 917 | 0.00301 ± 0.00013 | 0.00143 ± 0.00008 | 0.301 ± 0.013 | 0.143 ± 0.008 |
+| skew 0.5 (baseline) | 356.2 ± 9.3 | 486.5 ± 9.8 | 0 | 0 | 32,992 ± 871 | 44,608 ± 892 | 0.00281 ± 0.00008 | 0.00094 ± 0.00013 | 0.281 ± 0.008 | 0.094 ± 0.013 |
+| skew 1 | 331.8 ± 9.5 | 467.6 ± 10.2 | -24.3 ± 11.5 | -18.9 ± 14.3 | 30,684 ± 882 | 43,239 ± 944 | 0.00193 ± 0.00013 | 0.00020 ± 0.00013 | 0.193 ± 0.013 | 0.020 ± 0.013 |
+| skew 2 | 294.4 ± 9.8 | 414.1 ± 8.7 | -61.8 ± 13.8 | -72.4 ± 12.1 | 27,262 ± 924 | 38,075 ± 809 | -0.00008 ± 0.00031 | -0.00048 ± 0.00013 | -0.008 ± 0.031 | -0.048 ± 0.013 |
 
 **C. Inventory skew: markouts (ticks, + = against the market maker) and risk**
 
 | Setting | Markout 1 s v6 | Markout 1 s v8 | Markout 10 s v6 | Markout 10 s v8 | Markout 60 s v6 | Markout 60 s v8 | Max \|inv\| v6 | Max \|inv\| v8 | Max drawdown $ v6 | Max drawdown $ v8 |
 |---|---|---|---|---|---|---|---|---|---|---|
-| skew 0 | 0.458 ± 0.019 | 0.497 ± 0.014 | 0.477 ± 0.028 | 0.517 ± 0.019 | 0.493 ± 0.044 | 0.566 ± 0.037 | 1,000 ± 0 | 1,000 ± 0 | 79.72 ± 11.29 | 82.82 ± 6.84 |
-| skew 0.25 | 0.462 ± 0.021 | 0.556 ± 0.020 | 0.498 ± 0.031 | 0.587 ± 0.020 | 0.468 ± 0.036 | 0.626 ± 0.023 | 445 ± 28 | 424 ± 19 | 26.43 ± 9.38 | 28.81 ± 4.14 |
-| skew 0.5 (baseline) | 0.465 ± 0.022 | 0.616 ± 0.015 | 0.479 ± 0.022 | 0.672 ± 0.031 | 0.498 ± 0.023 | 0.682 ± 0.030 | 353 ± 12 | 368 ± 34 | 13.99 ± 1.09 | 46.93 ± 15.90 |
-| skew 1 | 0.588 ± 0.027 | 0.721 ± 0.031 | 0.609 ± 0.022 | 0.711 ± 0.025 | 0.605 ± 0.024 | 0.708 ± 0.024 | 290 ± 12 | 268 ± 8 | 23.57 ± 3.93 | 33.87 ± 4.26 |
-| skew 2 | 0.814 ± 0.063 | 0.824 ± 0.031 | 0.809 ± 0.074 | 0.805 ± 0.032 | 0.828 ± 0.088 | 0.825 ± 0.029 | 286 ± 32 | 230 ± 9 | 46.46 ± 10.97 | 50.02 ± 6.46 |
+| skew 0 | 0.450 ± 0.012 | 0.481 ± 0.009 | 0.471 ± 0.016 | 0.518 ± 0.011 | 0.492 ± 0.022 | 0.547 ± 0.019 | 998 ± 2 | 1,000 ± 0 | 78.74 ± 5.81 | 88.57 ± 5.59 |
+| skew 0.25 | 0.479 ± 0.013 | 0.553 ± 0.009 | 0.489 ± 0.016 | 0.591 ± 0.011 | 0.498 ± 0.017 | 0.605 ± 0.011 | 440 ± 13 | 406 ± 7 | 23.13 ± 3.44 | 25.86 ± 1.82 |
+| skew 0.5 (baseline) | 0.506 ± 0.013 | 0.594 ± 0.010 | 0.507 ± 0.014 | 0.645 ± 0.015 | 0.535 ± 0.015 | 0.649 ± 0.014 | 359 ± 7 | 345 ± 14 | 16.53 ± 1.31 | 33.52 ± 5.93 |
+| skew 1 | 0.597 ± 0.017 | 0.732 ± 0.019 | 0.618 ± 0.016 | 0.726 ± 0.015 | 0.623 ± 0.018 | 0.728 ± 0.015 | 302 ± 14 | 279 ± 6 | 22.95 ± 1.90 | 37.95 ± 3.47 |
+| skew 2 | 0.841 ± 0.034 | 0.826 ± 0.018 | 0.837 ± 0.039 | 0.800 ± 0.020 | 0.848 ± 0.042 | 0.814 ± 0.017 | 274 ± 15 | 223 ± 6 | 48.57 ± 6.91 | 50.78 ± 5.87 |
 
 ### D. Latency
 
-**Best setting:** on v6, latency 0. Profit falls at every step, from $93.21 at 0 ms to -$2.82 at 200 ms; 1 ms already costs $18.38 ± 7.52 (2.4 standard errors). On v8, latencies of 1-20 ms have higher means than 0 ms, but only 5 ms is more than 2 standard errors: there the market maker makes $60.77 (Δ +$34.35 ± 16.08, 2.1 standard errors; without seed 16, +$20.23 ± 8.12). 50 ms is level with the baseline and 200 ms is worse (-$42.41 ± 13.78). **The markets agree only that large latency hurts.**
+**Best setting:** on v6, latency 0. Profit falls at every step, from $91.29 at 0 ms to -$6.69 at 200 ms, and 1 ms already costs $14.92 ± 4.38. On v8, the best mean is at 1 ms ($52.44), but 1-20 ms are all within noise of 0 ms. 50 ms (-$18.37 ± 7.49) and 200 ms (-$60.45 ± 6.96) are significantly worse. **The markets agree that 50 ms and above hurts, and disagree below that** (see Open questions).
 
-Latency makes the market maker cross the book: fees rise from $0 to $25-31 an hour at 200 ms (8,500-10,400 shares taken). Markouts fall with latency (v6 1 s: 0.47 → 0.26 ticks at 200 ms) while profit falls too. A late quote that crosses pays the spread and the take fee, which a mid-to-mid markout does not measure. On v6, rebates are more than the whole net profit from 20 ms up.
+Latency makes the market maker cross the book: fees rise from $0 to $24-31 an hour at 200 ms. Markouts fall with latency (1 s: v6 0.51 → 0.29, v8 0.59 → 0.34 ticks at 200 ms) while profit falls too. A late quote that crosses pays the spread and the take fee, which a mid-to-mid markout does not measure. At 5 ms on v8, one hour (seed 59) lost $684.65 with inventory at the 1,000-share limit. That one hour raises the SD to $99, against $26-36 for the other latencies, and pulls the mean ($45.70) well below the median ($60.85). Rebates are more than the whole net profit from 20 ms up on v6, and at every latency on v8.
 
 **D. Latency: profit per hour ($)**
 
-| Setting | Net v6 | Net v8 | Δ net v6 | Δ net v8 | Gross v6 | Gross v8 | Rebates v6 | Rebates v8 | Fees v6 | Fees v8 | SD net v6 | SD net v8 | Mean/SD v6 | Mean/SD v8 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| latency 0 ms (baseline) | 93.21 ± 4.34 | 26.42 ± 13.88 | 0 | 0 | 31.37 ± 3.92 | -64.27 ± 15.00 | 61.85 ± 2.27 | 90.70 ± 2.69 | 0.00 ± 0.00 | 0.00 ± 0.00 | 19.41 | 62.08 | 4.80 | 0.43 |
-| latency 1 ms | 74.83 ± 7.37 | 51.05 ± 8.45 | -18.38 ± 7.52 | 24.62 ± 16.55 | 9.87 ± 7.27 | -39.80 ± 8.73 | 65.15 ± 2.99 | 91.03 ± 2.24 | 0.18 ± 0.05 | 0.18 ± 0.05 | 32.97 | 37.79 | 2.27 | 1.35 |
-| latency 5 ms | 67.62 ± 5.01 | 60.77 ± 6.55 | -25.59 ± 7.12 | 34.35 ± 16.08 | 11.43 ± 4.88 | -24.60 ± 7.72 | 57.42 ± 2.09 | 86.68 ± 3.04 | 1.23 ± 0.18 | 1.30 ± 0.16 | 22.40 | 29.31 | 3.02 | 2.07 |
-| latency 20 ms | 43.71 ± 8.01 | 47.87 ± 5.81 | -49.50 ± 8.37 | 21.45 ± 16.00 | -11.32 ± 9.38 | -28.94 ± 6.73 | 59.65 ± 2.94 | 80.78 ± 2.64 | 4.62 ± 0.45 | 3.97 ± 0.36 | 35.81 | 26.00 | 1.22 | 1.84 |
-| latency 50 ms | 22.37 ± 7.07 | 18.19 ± 8.49 | -70.84 ± 7.69 | -8.23 ± 17.50 | -31.48 ± 8.67 | -50.03 ± 8.93 | 63.85 ± 3.13 | 78.18 ± 2.66 | 10.00 ± 0.89 | 9.96 ± 0.49 | 31.62 | 37.97 | 0.71 | 0.48 |
-| latency 200 ms | -2.82 ± 9.67 | -15.99 ± 7.18 | -96.03 ± 10.89 | -42.41 ± 13.78 | -31.31 ± 9.70 | -57.82 ± 6.96 | 53.85 ± 2.30 | 72.89 ± 1.58 | 25.36 ± 2.08 | 31.06 ± 1.32 | 43.25 | 32.09 | -0.07 | -0.50 |
+| Setting | Net v6 | Net v8 | Δ net v6 | Δ net v8 | Median net v6 | Median net v8 | P5 net v6 | P5 net v8 | Gross v6 | Gross v8 | Rebates v6 | Rebates v8 | Fees v6 | Fees v8 | SD net v6 | SD net v8 | Mean/SD v6 | Mean/SD v8 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| latency 0 ms (baseline) | 91.29 ± 3.07 | 39.09 ± 5.90 | 0 | 0 | 89.55 | 50.63 | 56.91 | -6.06 | 25.30 ± 2.75 | -50.12 ± 6.59 | 65.98 ± 1.74 | 89.22 ± 1.78 | 0.00 ± 0.00 | 0.00 ± 0.00 | 23.74 | 45.70 | 3.84 | 0.86 |
+| latency 1 ms | 76.37 ± 3.69 | 52.44 ± 3.72 | -14.92 ± 4.38 | 13.35 ± 7.36 | 80.75 | 54.11 | 33.41 | 7.16 | 12.81 ± 3.66 | -36.73 ± 4.15 | 63.78 ± 1.69 | 89.40 ± 1.42 | 0.22 ± 0.03 | 0.23 ± 0.03 | 28.59 | 28.78 | 2.67 | 1.82 |
+| latency 5 ms | 70.87 ± 3.43 | 45.70 ± 12.84 | -20.41 ± 4.72 | 6.60 ± 14.44 | 74.22 | 60.85 | 26.48 | 11.20 | 11.39 ± 3.43 | -35.98 ± 12.99 | 60.69 ± 1.36 | 82.82 ± 1.46 | 1.20 ± 0.09 | 1.15 ± 0.08 | 26.53 | 99.47 | 2.67 | 0.46 |
+| latency 20 ms | 46.65 ± 3.90 | 44.49 ± 3.93 | -44.64 ± 4.75 | 5.40 ± 7.51 | 51.64 | 47.03 | -16.41 | -2.69 | -9.11 ± 4.75 | -31.68 ± 4.36 | 60.19 ± 1.74 | 80.38 ± 1.46 | 4.43 ± 0.25 | 4.21 ± 0.24 | 30.24 | 30.43 | 1.54 | 1.46 |
+| latency 50 ms | 24.51 ± 5.61 | 20.73 ± 4.12 | -66.77 ± 6.61 | -18.37 ± 7.49 | 33.80 | 18.38 | -28.64 | -26.63 | -27.55 ± 5.93 | -47.85 ± 4.52 | 61.35 ± 1.62 | 78.92 ± 1.55 | 9.29 ± 0.45 | 10.35 ± 0.41 | 43.46 | 31.93 | 0.56 | 0.65 |
+| latency 200 ms | -6.69 ± 5.69 | -21.36 ± 4.58 | -97.97 ± 6.54 | -60.45 ± 6.96 | 1.02 | -20.58 | -88.07 | -91.23 | -36.90 ± 5.88 | -65.33 ± 4.86 | 54.42 ± 1.61 | 75.01 ± 1.51 | 24.21 ± 1.25 | 31.05 ± 0.99 | 44.09 | 35.44 | -0.15 | -0.60 |
 
 **D. Latency: activity**
 
 | Setting | Fills/h v6 | Fills/h v8 | Δ fills v6 | Δ fills v8 | Shares v6 | Shares v8 | Net/share $ v6 | Net/share $ v8 | Net/share ticks v6 | Net/share ticks v8 |
 |---|---|---|---|---|---|---|---|---|---|---|
-| latency 0 ms (baseline) | 333.8 ± 12.3 | 494.3 ± 14.8 | 0 | 0 | 30,924 ± 1,134 | 45,348 ± 1,346 | 0.00305 ± 0.00014 | 0.00065 ± 0.00030 | 0.305 ± 0.014 | 0.065 ± 0.030 |
-| latency 1 ms | 355.1 ± 16.1 | 498.9 ± 12.6 | 21.2 ± 19.8 | 4.5 ± 17.3 | 32,634 ± 1,499 | 45,576 ± 1,121 | 0.00233 ± 0.00025 | 0.00113 ± 0.00018 | 0.233 ± 0.025 | 0.113 ± 0.018 |
-| latency 5 ms | 317.9 ± 11.9 | 477.6 ± 16.9 | -15.9 ± 17.8 | -16.7 ± 21.7 | 29,123 ± 1,080 | 43,773 ± 1,548 | 0.00236 ± 0.00018 | 0.00144 ± 0.00016 | 0.236 ± 0.018 | 0.144 ± 0.016 |
-| latency 20 ms | 342.9 ± 17.6 | 454.8 ± 15.3 | 9.1 ± 13.3 | -39.5 ± 23.6 | 31,366 ± 1,596 | 41,713 ± 1,386 | 0.00157 ± 0.00029 | 0.00120 ± 0.00016 | 0.157 ± 0.029 | 0.120 ± 0.016 |
-| latency 50 ms | 381.1 ± 19.3 | 461.9 ± 16.1 | 47.4 ± 22.8 | -32.5 ± 17.2 | 35,260 ± 1,835 | 42,410 ± 1,455 | 0.00080 ± 0.00023 | 0.00045 ± 0.00021 | 0.080 ± 0.023 | 0.045 ± 0.021 |
-| latency 200 ms | 380.7 ± 19.3 | 504.2 ± 12.9 | 46.9 ± 23.6 | 9.9 ± 16.4 | 35,378 ± 1,804 | 46,797 ± 1,141 | 0.00008 ± 0.00022 | -0.00033 ± 0.00015 | 0.008 ± 0.022 | -0.033 ± 0.015 |
+| latency 0 ms (baseline) | 356.2 ± 9.3 | 486.5 ± 9.8 | 0 | 0 | 32,992 ± 871 | 44,608 ± 892 | 0.00281 ± 0.00008 | 0.00094 ± 0.00013 | 0.281 ± 0.008 | 0.094 ± 0.013 |
+| latency 1 ms | 347.6 ± 9.3 | 489.3 ± 7.8 | -8.6 ± 13.2 | 2.9 ± 10.8 | 31,966 ± 847 | 44,774 ± 711 | 0.00245 ± 0.00012 | 0.00120 ± 0.00009 | 0.245 ± 0.012 | 0.120 ± 0.009 |
+| latency 5 ms | 334.5 ± 7.5 | 457.8 ± 8.2 | -21.6 ± 11.8 | -28.7 ± 11.9 | 30,747 ± 693 | 41,793 ± 743 | 0.00235 ± 0.00012 | 0.00114 ± 0.00029 | 0.235 ± 0.012 | 0.114 ± 0.029 |
+| latency 20 ms | 344.1 ± 10.1 | 453.2 ± 8.5 | -12.0 ± 13.2 | -33.3 ± 13.8 | 31,569 ± 929 | 41,592 ± 775 | 0.00165 ± 0.00015 | 0.00112 ± 0.00010 | 0.165 ± 0.015 | 0.112 ± 0.010 |
+| latency 50 ms | 364.8 ± 10.0 | 466.4 ± 9.6 | 8.6 ± 13.0 | -20.1 ± 11.9 | 33,771 ± 938 | 42,911 ± 881 | 0.00082 ± 0.00020 | 0.00052 ± 0.00010 | 0.082 ± 0.020 | 0.052 ± 0.010 |
+| latency 200 ms | 378.1 ± 12.6 | 515.2 ± 11.3 | 21.9 ± 14.6 | 28.7 ± 14.3 | 35,281 ± 1,192 | 47,856 ± 1,047 | 0.00006 ± 0.00016 | -0.00039 ± 0.00009 | 0.006 ± 0.016 | -0.039 ± 0.009 |
 
 **D. Latency: markouts (ticks, + = against the market maker) and risk**
 
 | Setting | Markout 1 s v6 | Markout 1 s v8 | Markout 10 s v6 | Markout 10 s v8 | Markout 60 s v6 | Markout 60 s v8 | Max \|inv\| v6 | Max \|inv\| v8 | Max drawdown $ v6 | Max drawdown $ v8 |
 |---|---|---|---|---|---|---|---|---|---|---|
-| latency 0 ms (baseline) | 0.465 ± 0.022 | 0.616 ± 0.015 | 0.479 ± 0.022 | 0.672 ± 0.031 | 0.498 ± 0.023 | 0.682 ± 0.030 | 353 ± 12 | 368 ± 34 | 13.99 ± 1.09 | 46.93 ± 15.90 |
-| latency 1 ms | 0.521 ± 0.022 | 0.579 ± 0.016 | 0.544 ± 0.028 | 0.625 ± 0.022 | 0.536 ± 0.027 | 0.629 ± 0.027 | 365 ± 21 | 359 ± 14 | 22.51 ± 5.26 | 25.37 ± 3.86 |
-| latency 5 ms | 0.482 ± 0.019 | 0.540 ± 0.015 | 0.494 ± 0.026 | 0.586 ± 0.019 | 0.482 ± 0.021 | 0.570 ± 0.020 | 383 ± 17 | 367 ± 16 | 18.11 ± 2.55 | 19.17 ± 2.40 |
-| latency 20 ms | 0.470 ± 0.022 | 0.497 ± 0.014 | 0.500 ± 0.026 | 0.528 ± 0.018 | 0.498 ± 0.027 | 0.548 ± 0.020 | 394 ± 23 | 366 ± 13 | 25.98 ± 5.10 | 22.06 ± 3.01 |
-| latency 50 ms | 0.464 ± 0.020 | 0.470 ± 0.013 | 0.473 ± 0.026 | 0.516 ± 0.020 | 0.509 ± 0.026 | 0.549 ± 0.025 | 389 ± 16 | 392 ± 20 | 30.69 ± 3.69 | 33.96 ± 5.58 |
-| latency 200 ms | 0.264 ± 0.015 | 0.342 ± 0.010 | 0.312 ± 0.020 | 0.378 ± 0.015 | 0.321 ± 0.018 | 0.382 ± 0.017 | 417 ± 12 | 415 ± 15 | 40.23 ± 8.55 | 44.21 ± 4.79 |
+| latency 0 ms (baseline) | 0.506 ± 0.013 | 0.594 ± 0.010 | 0.507 ± 0.014 | 0.645 ± 0.015 | 0.535 ± 0.015 | 0.649 ± 0.014 | 359 ± 7 | 345 ± 14 | 16.53 ± 1.31 | 33.52 ± 5.93 |
+| latency 1 ms | 0.510 ± 0.013 | 0.570 ± 0.010 | 0.519 ± 0.015 | 0.612 ± 0.011 | 0.525 ± 0.016 | 0.618 ± 0.012 | 362 ± 9 | 361 ± 7 | 19.27 ± 2.10 | 24.65 ± 1.83 |
+| latency 5 ms | 0.502 ± 0.014 | 0.534 ± 0.012 | 0.499 ± 0.016 | 0.593 ± 0.024 | 0.504 ± 0.014 | 0.597 ± 0.033 | 380 ± 9 | 363 ± 13 | 19.98 ± 1.93 | 31.91 ± 11.96 |
+| latency 20 ms | 0.475 ± 0.015 | 0.495 ± 0.009 | 0.497 ± 0.018 | 0.541 ± 0.012 | 0.490 ± 0.016 | 0.553 ± 0.012 | 389 ± 12 | 373 ± 10 | 24.61 ± 2.36 | 22.46 ± 2.09 |
+| latency 50 ms | 0.468 ± 0.016 | 0.467 ± 0.008 | 0.481 ± 0.020 | 0.516 ± 0.011 | 0.498 ± 0.021 | 0.521 ± 0.011 | 399 ± 15 | 395 ± 12 | 32.38 ± 4.65 | 31.68 ± 2.95 |
+| latency 200 ms | 0.289 ± 0.011 | 0.342 ± 0.006 | 0.324 ± 0.012 | 0.386 ± 0.009 | 0.344 ± 0.013 | 0.400 ± 0.010 | 430 ± 11 | 465 ± 16 | 42.58 ± 4.40 | 48.49 ± 3.42 |
 
 ### E. Informed flow (stress test)
 
-**Best setting:** f = 0 on both markets. f = 0.4 costs $41.13 ± 6.68 an hour on v6 and $59.63 ± 22.07 on v8. f = 0.8 costs $117.99 ± 7.87 and $112.04 ± 18.52. Every cost is more than 2 standard errors, and the markets agree. Net profit turns negative at f = 0.8 on both markets (-$24.77 and -$85.62), and on v8 already at f = 0.4 (-$33.20).
+**Best setting:** f = 0 on both markets. f = 0.4 costs $39.79 ± 4.81 (v6) and $44.96 ± 8.15 (v8) an hour; f = 0.8 costs $120.00 ± 5.34 and $121.90 ± 8.20. The markets agree. At f = 0.8, net profit is negative on both markets: the mean is -$28.71 and -$82.80, the median -$27.20 and -$78.04, and the worst 5% of hours lose $89 and $165.
 
-Markouts rise with f (60 s: v6 0.50 → 0.79, v8 0.68 → 0.93 ticks), fills fall slightly, and the v6 drawdown more than triples (14 → 48). The rebate barely moves ($61.85 → $55.48 on v6), so the whole loss is in trading: gross profit falls from $31.37 to -$80.25. At f = 0.4 on v6, the $60.49 rebate is more than the whole $52.08 net profit. Across 20 seeds the markouts rise with f; the one-seed illustration above showed them falling, which is why it is labelled an illustration.
+Markouts rise with f (60 s: v6 0.54 → 0.57 → 0.85, v8 0.65 → 0.69 → 0.91 ticks), and fills fall (v6 356 → 318 → 289 an hour). The rebate falls only with the fills ($65.98 → $53.66 on v6), so most of the loss is in trading: gross profit falls from $25.30 to -$82.37. At f = 0.4 on v6, the $59.00 rebate is more than the whole $51.50 net profit.
 
 **E. Informed flow (stress test): profit per hour ($)**
 
-| Setting | Net v6 | Net v8 | Δ net v6 | Δ net v8 | Gross v6 | Gross v8 | Rebates v6 | Rebates v8 | Fees v6 | Fees v8 | SD net v6 | SD net v8 | Mean/SD v6 | Mean/SD v8 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| f = 0 (baseline) | 93.21 ± 4.34 | 26.42 ± 13.88 | 0 | 0 | 31.37 ± 3.92 | -64.27 ± 15.00 | 61.85 ± 2.27 | 90.70 ± 2.69 | 0.00 ± 0.00 | 0.00 ± 0.00 | 19.41 | 62.08 | 4.80 | 0.43 |
-| f = 0.4 | 52.08 ± 4.87 | -33.20 ± 16.36 | -41.13 ± 6.68 | -59.63 ± 22.07 | -8.41 ± 4.28 | -116.29 ± 18.49 | 60.49 ± 2.73 | 83.09 ± 3.53 | 0.00 ± 0.00 | 0.00 ± 0.00 | 21.79 | 73.17 | 2.39 | -0.45 |
-| f = 0.8 | -24.77 ± 6.54 | -85.62 ± 11.26 | -117.99 ± 7.87 | -112.04 ± 18.52 | -80.25 ± 7.80 | -157.60 ± 13.81 | 55.48 ± 3.38 | 71.98 ± 3.76 | 0.00 ± 0.00 | 0.00 ± 0.00 | 29.27 | 50.37 | -0.85 | -1.70 |
+| Setting | Net v6 | Net v8 | Δ net v6 | Δ net v8 | Median net v6 | Median net v8 | P5 net v6 | P5 net v8 | Gross v6 | Gross v8 | Rebates v6 | Rebates v8 | Fees v6 | Fees v8 | SD net v6 | SD net v8 | Mean/SD v6 | Mean/SD v8 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| f = 0 (baseline) | 91.29 ± 3.07 | 39.09 ± 5.90 | 0 | 0 | 89.55 | 50.63 | 56.91 | -6.06 | 25.30 ± 2.75 | -50.12 ± 6.59 | 65.98 ± 1.74 | 89.22 ± 1.78 | 0.00 ± 0.00 | 0.00 ± 0.00 | 23.74 | 45.70 | 3.84 | 0.86 |
+| f = 0.4 | 51.50 ± 3.66 | -5.87 ± 6.67 | -39.79 ± 4.81 | -44.96 ± 8.15 | 51.74 | 6.76 | 1.25 | -98.43 | -7.50 ± 3.85 | -89.70 ± 7.50 | 59.00 ± 1.70 | 83.83 ± 1.78 | 0.00 ± 0.00 | 0.00 ± 0.00 | 28.31 | 51.66 | 1.82 | -0.11 |
+| f = 0.8 | -28.71 ± 4.81 | -82.80 ± 5.21 | -120.00 ± 5.34 | -121.90 ± 8.20 | -27.20 | -78.04 | -89.15 | -165.44 | -82.37 ± 5.06 | -152.31 ± 6.27 | 53.66 ± 1.92 | 69.50 ± 1.97 | 0.00 ± 0.00 | 0.00 ± 0.00 | 37.22 | 40.38 | -0.77 | -2.05 |
 
 **E. Informed flow (stress test): activity**
 
 | Setting | Fills/h v6 | Fills/h v8 | Δ fills v6 | Δ fills v8 | Shares v6 | Shares v8 | Net/share $ v6 | Net/share $ v8 | Net/share ticks v6 | Net/share ticks v8 |
 |---|---|---|---|---|---|---|---|---|---|---|
-| f = 0 (baseline) | 333.8 ± 12.3 | 494.3 ± 14.8 | 0 | 0 | 30,924 ± 1,134 | 45,348 ± 1,346 | 0.00305 ± 0.00014 | 0.00065 ± 0.00030 | 0.305 ± 0.014 | 0.065 ± 0.030 |
-| f = 0.4 | 327.1 ± 14.9 | 450.8 ± 19.2 | -6.7 ± 16.4 | -43.5 ± 22.9 | 30,247 ± 1,366 | 41,545 ± 1,765 | 0.00173 ± 0.00013 | -0.00064 ± 0.00035 | 0.173 ± 0.013 | -0.064 ± 0.035 |
-| f = 0.8 | 298.9 ± 18.2 | 391.2 ± 20.7 | -34.9 ± 20.8 | -103.1 ± 23.3 | 27,741 ± 1,691 | 35,990 ± 1,880 | -0.00087 ± 0.00025 | -0.00230 ± 0.00027 | -0.087 ± 0.025 | -0.230 ± 0.027 |
+| f = 0 (baseline) | 356.2 ± 9.3 | 486.5 ± 9.8 | 0 | 0 | 32,992 ± 871 | 44,608 ± 892 | 0.00281 ± 0.00008 | 0.00094 ± 0.00013 | 0.281 ± 0.008 | 0.094 ± 0.013 |
+| f = 0.4 | 318.3 ± 9.1 | 455.3 ± 9.6 | -37.8 ± 13.0 | -31.2 ± 13.2 | 29,500 ± 849 | 41,916 ± 891 | 0.00180 ± 0.00012 | -0.00007 ± 0.00015 | 0.180 ± 0.012 | -0.007 ± 0.015 |
+| f = 0.8 | 288.7 ± 10.2 | 377.5 ± 10.8 | -67.5 ± 13.8 | -108.9 ± 14.1 | 26,832 ± 958 | 34,752 ± 984 | -0.00117 ± 0.00024 | -0.00238 ± 0.00014 | -0.117 ± 0.024 | -0.238 ± 0.014 |
 
 **E. Informed flow (stress test): markouts (ticks, + = against the market maker) and risk**
 
 | Setting | Markout 1 s v6 | Markout 1 s v8 | Markout 10 s v6 | Markout 10 s v8 | Markout 60 s v6 | Markout 60 s v8 | Max \|inv\| v6 | Max \|inv\| v8 | Max drawdown $ v6 | Max drawdown $ v8 |
 |---|---|---|---|---|---|---|---|---|---|---|
-| f = 0 (baseline) | 0.465 ± 0.022 | 0.616 ± 0.015 | 0.479 ± 0.022 | 0.672 ± 0.031 | 0.498 ± 0.023 | 0.682 ± 0.030 | 353 ± 12 | 368 ± 34 | 13.99 ± 1.09 | 46.93 ± 15.90 |
-| f = 0.4 | 0.547 ± 0.015 | 0.658 ± 0.034 | 0.535 ± 0.011 | 0.726 ± 0.033 | 0.563 ± 0.019 | 0.747 ± 0.046 | 371 ± 11 | 387 ± 17 | 23.40 ± 3.46 | 65.82 ± 15.60 |
-| f = 0.8 | 0.633 ± 0.028 | 0.726 ± 0.029 | 0.709 ± 0.034 | 0.797 ± 0.032 | 0.787 ± 0.031 | 0.928 ± 0.030 | 416 ± 14 | 356 ± 11 | 47.58 ± 4.00 | 96.64 ± 11.15 |
+| f = 0 (baseline) | 0.506 ± 0.013 | 0.594 ± 0.010 | 0.507 ± 0.014 | 0.645 ± 0.015 | 0.535 ± 0.015 | 0.649 ± 0.014 | 359 ± 7 | 345 ± 14 | 16.53 ± 1.31 | 33.52 ± 5.93 |
+| f = 0.4 | 0.529 ± 0.012 | 0.643 ± 0.014 | 0.547 ± 0.016 | 0.687 ± 0.015 | 0.570 ± 0.014 | 0.691 ± 0.019 | 376 ± 8 | 350 ± 9 | 24.30 ± 2.35 | 44.39 ± 5.81 |
+| f = 0.8 | 0.645 ± 0.018 | 0.732 ± 0.017 | 0.740 ± 0.020 | 0.791 ± 0.017 | 0.850 ± 0.022 | 0.910 ± 0.018 | 433 ± 12 | 352 ± 7 | 55.86 ± 3.80 | 92.45 ± 5.17 |
 
 ### F. Rebate tier
 
-Fees only change the accounting. Fills, gross profit, markouts and inventory are therefore identical in all three rows (Δ fills is exactly 0), and net profit moves by the rebate difference × shares: +$27.83 on v6 ($0.0009 × 30,924 shares) and +$40.81 on v8. The high tier is best, trivially. What matters is the level: without a rebate, v6 still makes $31.37 ± 3.92 an hour, while v8 loses $64.27 ± 15.00. Rebates are 66% (v6) and 343% (v8) of net profit at the base tier, and 74% and 196% at the high tier. Max drawdown differs between the rows only because it is measured on net profit.
+Fees only change the accounting. Fills, gross profit, markouts and inventory are therefore identical in all three rows (Δ fills is exactly 0), and net profit moves by the rebate difference × shares: +$29.69 on v6 ($0.0009 × 32,992 shares) and +$40.15 on v8. The high tier is best, trivially. What matters is the level. Without a rebate, v6 still makes $25.30 ± 2.75 an hour (median $27.23), while v8 loses $50.12 ± 6.59, with its worst 5% of hours losing $113. Rebates are 72% (v6) and 228% (v8) of net profit at the base tier, and 79% and 163% at the high tier. Max drawdown differs between the rows only because it is measured on net profit.
 
 **F. Rebate tier: profit per hour ($)**
 
-| Setting | Net v6 | Net v8 | Δ net v6 | Δ net v8 | Gross v6 | Gross v8 | Rebates v6 | Rebates v8 | Fees v6 | Fees v8 | SD net v6 | SD net v8 | Mean/SD v6 | Mean/SD v8 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| rebate $0 | 31.37 ± 3.92 | -64.27 ± 15.00 | -61.85 ± 2.27 | -90.70 ± 2.69 | 31.37 ± 3.92 | -64.27 ± 15.00 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 | 17.54 | 67.10 | 1.79 | -0.96 |
-| rebate $0.0020 (base) (baseline) | 93.21 ± 4.34 | 26.42 ± 13.88 | 0 | 0 | 31.37 ± 3.92 | -64.27 ± 15.00 | 61.85 ± 2.27 | 90.70 ± 2.69 | 0.00 ± 0.00 | 0.00 ± 0.00 | 19.41 | 62.08 | 4.80 | 0.43 |
-| rebate $0.0029 (high tier) | 121.04 ± 4.87 | 67.24 ± 13.52 | 27.83 ± 1.02 | 40.81 ± 1.21 | 31.37 ± 3.92 | -64.27 ± 15.00 | 89.68 ± 3.29 | 131.51 ± 3.90 | 0.00 ± 0.00 | 0.00 ± 0.00 | 21.80 | 60.47 | 5.55 | 1.11 |
+| Setting | Net v6 | Net v8 | Δ net v6 | Δ net v8 | Median net v6 | Median net v8 | P5 net v6 | P5 net v8 | Gross v6 | Gross v8 | Rebates v6 | Rebates v8 | Fees v6 | Fees v8 | SD net v6 | SD net v8 | Mean/SD v6 | Mean/SD v8 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| rebate $0 | 25.30 ± 2.75 | -50.12 ± 6.59 | -65.98 ± 1.74 | -89.22 ± 1.78 | 27.23 | -39.69 | -8.29 | -113.36 | 25.30 ± 2.75 | -50.12 ± 6.59 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 | 21.29 | 51.08 | 1.19 | -0.98 |
+| rebate $0.0020 (base) (baseline) | 91.29 ± 3.07 | 39.09 ± 5.90 | 0 | 0 | 89.55 | 50.63 | 56.91 | -6.06 | 25.30 ± 2.75 | -50.12 ± 6.59 | 65.98 ± 1.74 | 89.22 ± 1.78 | 0.00 ± 0.00 | 0.00 ± 0.00 | 23.74 | 45.70 | 3.84 | 0.86 |
+| rebate $0.0029 (high tier) | 120.98 ± 3.49 | 79.24 ± 5.74 | 29.69 ± 0.78 | 40.15 ± 0.80 | 117.72 | 91.44 | 89.29 | 38.96 | 25.30 ± 2.75 | -50.12 ± 6.59 | 95.68 ± 2.53 | 129.36 ± 2.59 | 0.00 ± 0.00 | 0.00 ± 0.00 | 27.06 | 44.48 | 4.47 | 1.78 |
 
 **F. Rebate tier: activity**
 
 | Setting | Fills/h v6 | Fills/h v8 | Δ fills v6 | Δ fills v8 | Shares v6 | Shares v8 | Net/share $ v6 | Net/share $ v8 | Net/share ticks v6 | Net/share ticks v8 |
 |---|---|---|---|---|---|---|---|---|---|---|
-| rebate $0 | 333.8 ± 12.3 | 494.3 ± 14.8 | 0.0 ± 0.0 | 0.0 ± 0.0 | 30,924 ± 1,134 | 45,348 ± 1,346 | 0.00105 ± 0.00014 | -0.00135 ± 0.00030 | 0.105 ± 0.014 | -0.135 ± 0.030 |
-| rebate $0.0020 (base) (baseline) | 333.8 ± 12.3 | 494.3 ± 14.8 | 0 | 0 | 30,924 ± 1,134 | 45,348 ± 1,346 | 0.00305 ± 0.00014 | 0.00065 ± 0.00030 | 0.305 ± 0.014 | 0.065 ± 0.030 |
-| rebate $0.0029 (high tier) | 333.8 ± 12.3 | 494.3 ± 14.8 | 0.0 ± 0.0 | 0.0 ± 0.0 | 30,924 ± 1,134 | 45,348 ± 1,346 | 0.00395 ± 0.00014 | 0.00155 ± 0.00030 | 0.395 ± 0.014 | 0.155 ± 0.030 |
+| rebate $0 | 356.2 ± 9.3 | 486.5 ± 9.8 | 0.0 ± 0.0 | 0.0 ± 0.0 | 32,992 ± 871 | 44,608 ± 892 | 0.00081 ± 0.00008 | -0.00106 ± 0.00013 | 0.081 ± 0.008 | -0.106 ± 0.013 |
+| rebate $0.0020 (base) (baseline) | 356.2 ± 9.3 | 486.5 ± 9.8 | 0 | 0 | 32,992 ± 871 | 44,608 ± 892 | 0.00281 ± 0.00008 | 0.00094 ± 0.00013 | 0.281 ± 0.008 | 0.094 ± 0.013 |
+| rebate $0.0029 (high tier) | 356.2 ± 9.3 | 486.5 ± 9.8 | 0.0 ± 0.0 | 0.0 ± 0.0 | 32,992 ± 871 | 44,608 ± 892 | 0.00371 ± 0.00008 | 0.00184 ± 0.00013 | 0.371 ± 0.008 | 0.184 ± 0.013 |
 
 **F. Rebate tier: markouts (ticks, + = against the market maker) and risk**
 
 | Setting | Markout 1 s v6 | Markout 1 s v8 | Markout 10 s v6 | Markout 10 s v8 | Markout 60 s v6 | Markout 60 s v8 | Max \|inv\| v6 | Max \|inv\| v8 | Max drawdown $ v6 | Max drawdown $ v8 |
 |---|---|---|---|---|---|---|---|---|---|---|
-| rebate $0 | 0.465 ± 0.022 | 0.616 ± 0.015 | 0.479 ± 0.022 | 0.672 ± 0.031 | 0.498 ± 0.023 | 0.682 ± 0.030 | 353 ± 12 | 368 ± 34 | 18.57 ± 1.49 | 78.73 ± 16.31 |
-| rebate $0.0020 (base) (baseline) | 0.465 ± 0.022 | 0.616 ± 0.015 | 0.479 ± 0.022 | 0.672 ± 0.031 | 0.498 ± 0.023 | 0.682 ± 0.030 | 353 ± 12 | 368 ± 34 | 13.99 ± 1.09 | 46.93 ± 15.90 |
-| rebate $0.0029 (high tier) | 0.465 ± 0.022 | 0.616 ± 0.015 | 0.479 ± 0.022 | 0.672 ± 0.031 | 0.498 ± 0.023 | 0.682 ± 0.030 | 353 ± 12 | 368 ± 34 | 13.14 ± 1.12 | 43.17 ± 15.94 |
+| rebate $0 | 0.506 ± 0.013 | 0.594 ± 0.010 | 0.507 ± 0.014 | 0.645 ± 0.015 | 0.535 ± 0.015 | 0.649 ± 0.014 | 359 ± 7 | 345 ± 14 | 23.48 ± 2.22 | 64.65 ± 6.65 |
+| rebate $0.0020 (base) (baseline) | 0.506 ± 0.013 | 0.594 ± 0.010 | 0.507 ± 0.014 | 0.645 ± 0.015 | 0.535 ± 0.015 | 0.649 ± 0.014 | 359 ± 7 | 345 ± 14 | 16.53 ± 1.31 | 33.52 ± 5.93 |
+| rebate $0.0029 (high tier) | 0.506 ± 0.013 | 0.594 ± 0.010 | 0.507 ± 0.014 | 0.645 ± 0.015 | 0.535 ± 0.015 | 0.649 ± 0.014 | 359 ± 7 | 345 ± 14 | 15.17 ± 1.17 | 29.79 ± 5.91 |
 
 ### G. Offset × informed flow
 
-**Does quoting wider protect against informed flow? Yes.** The last table gives the paired cost of informed flow at each offset: the same offset and seed, compared with f = 0. At f = 0.8 the cost is $118 (v6) and $112 (v8) at offset 0, $35 and $21 at offset 1, $11 and -$3 at offset 2, and -$12 and -$0.3 at offset 3 (a negative cost means a gain). At offsets 0 and 1 the cost is more than 2 standard errors on both markets. At offsets 2-3 it is within noise, except for v6 at offset 3: there informed flow raises profit by $12.08 ± 5.27 (2.3 standard errors). v8 does not show this, so it may be chance.
+**Does quoting wider protect against informed flow? Yes.** The last table gives the paired cost of informed flow at each offset: the same offset and seed, compared with f = 0. At f = 0.8 the cost is:
+
+| Offset | v6 | v8 |
+|---|---|---|
+| 0 | $120.00 ± 5.34 | $121.90 ± 8.20 |
+| 1 | $34.28 ± 4.81 | $26.37 ± 3.06 |
+| 2 | $11.14 ± 4.00 | -$2.38 ± 2.27 (within noise) |
+| 3 | -$9.42 ± 3.47 (a gain) | -$5.66 ± 2.51 (a gain) |
+
+At offset 3, informed flow raises profit significantly on both markets. A likely reason, not checked: a quote 3 ticks away fills only on large moves, and informed flow makes large moves that partly come back more common. At f = 0.4 the cost is significant at offsets 0-2 on v8 and only at offset 0 on v6.
 
 Protection is not the same as profit. The best offset by net profit:
 
-- f = 0: offset 0 on both markets (on v8, offset 1 is within noise of it).
-- f = 0.4: offset 0 on v6 ($52.08 against $25.87 at offset 1); offset 1 on v8 ($13.33 against -$33.20 at offset 0).
-- f = 0.8: offset 3 on v6 ($21.99 ± 3.21); offset 2 on v8 ($9.24 ± 3.83, with offset 3's $3.99 within noise of it).
+- f = 0: offset 0 on both markets, by more than 2 standard errors.
+- f = 0.4: offset 0 on v6 ($51.50 against $19.10 at offset 1). Offset 1 on v8 ($17.75), ahead of offset 3 ($3.63) and offset 0 (-$5.87).
+- f = 0.8: offset 3 on v6 ($15.14 ± 3.01, ahead of offset 2 by more than 2 standard errors). Offset 2 on v8 ($7.53 ± 1.77), with offset 3's $4.43 within noise of it.
 
-The best offset widens as informed flow grows, and the two markets agree on that pattern. At wide offsets the rebate is a small part of net profit: $1.87 of $21.99 at offset 3, f = 0.8 on v6. Markouts at offsets 1-3 barely change with f, because those quotes fill only on large moves anyway.
+The best offset widens as informed flow grows, and the markets agree on that pattern. At wide offsets the rebate is a small part of net profit: 12% (v6) and 19% (v8) at offset 3, f = 0.8.
 
 **G. Offset x informed flow: profit per hour ($)**
 
-| Setting | Net v6 | Net v8 | Δ net v6 | Δ net v8 | Gross v6 | Gross v8 | Rebates v6 | Rebates v8 | Fees v6 | Fees v8 | SD net v6 | SD net v8 | Mean/SD v6 | Mean/SD v8 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| offset 0, f = 0 (baseline) | 93.21 ± 4.34 | 26.42 ± 13.88 | 0 | 0 | 31.37 ± 3.92 | -64.27 ± 15.00 | 61.85 ± 2.27 | 90.70 ± 2.69 | 0.00 ± 0.00 | 0.00 ± 0.00 | 19.41 | 62.08 | 4.80 | 0.43 |
-| offset 0, f = 0.4 | 52.08 ± 4.87 | -33.20 ± 16.36 | -41.13 ± 6.68 | -59.63 ± 22.07 | -8.41 ± 4.28 | -116.29 ± 18.49 | 60.49 ± 2.73 | 83.09 ± 3.53 | 0.00 ± 0.00 | 0.00 ± 0.00 | 21.79 | 73.17 | 2.39 | -0.45 |
-| offset 0, f = 0.8 | -24.77 ± 6.54 | -85.62 ± 11.26 | -117.99 ± 7.87 | -112.04 ± 18.52 | -80.25 ± 7.80 | -157.60 ± 13.81 | 55.48 ± 3.38 | 71.98 ± 3.76 | 0.00 ± 0.00 | 0.00 ± 0.00 | 29.27 | 50.37 | -0.85 | -1.70 |
-| offset 1, f = 0 | 24.50 ± 3.56 | 23.04 ± 3.54 | -68.72 ± 6.72 | -3.39 ± 13.77 | 7.74 ± 3.70 | 9.60 ± 3.68 | 16.75 ± 0.96 | 13.44 ± 0.75 | 0.00 ± 0.00 | 0.00 ± 0.00 | 15.94 | 15.85 | 1.54 | 1.45 |
-| offset 1, f = 0.4 | 25.87 ± 6.18 | 13.33 ± 3.56 | -67.34 ± 7.67 | -13.10 ± 13.74 | 8.66 ± 5.98 | -1.72 ± 3.32 | 17.22 ± 0.83 | 15.04 ± 0.90 | 0.00 ± 0.00 | 0.00 ± 0.00 | 27.65 | 15.92 | 0.94 | 0.84 |
-| offset 1, f = 0.8 | -10.61 ± 7.89 | 2.32 ± 3.92 | -103.82 ± 8.03 | -24.10 ± 14.02 | -26.80 ± 7.99 | -10.60 ± 3.66 | 16.19 ± 1.18 | 12.92 ± 0.58 | 0.00 ± 0.00 | 0.00 ± 0.00 | 35.30 | 17.55 | -0.30 | 0.13 |
-| offset 2, f = 0 | 17.32 ± 5.01 | 5.83 ± 2.21 | -75.89 ± 6.48 | -20.60 ± 13.73 | 12.74 ± 4.86 | 3.70 ± 2.19 | 4.59 ± 0.57 | 2.12 ± 0.19 | 0.00 ± 0.00 | 0.00 ± 0.00 | 22.39 | 9.87 | 0.77 | 0.59 |
-| offset 2, f = 0.4 | 16.97 ± 3.81 | 1.46 ± 2.71 | -76.24 ± 5.43 | -24.96 ± 14.37 | 11.91 ± 3.77 | -1.05 ± 2.64 | 5.06 ± 0.45 | 2.51 ± 0.25 | 0.00 ± 0.00 | 0.00 ± 0.00 | 17.02 | 12.10 | 1.00 | 0.12 |
-| offset 2, f = 0.8 | 6.24 ± 4.96 | 9.24 ± 3.83 | -86.97 ± 7.30 | -17.19 ± 13.39 | 1.21 ± 4.80 | 6.66 ± 3.84 | 5.03 ± 0.40 | 2.58 ± 0.24 | 0.00 ± 0.00 | 0.00 ± 0.00 | 22.20 | 17.15 | 0.28 | 0.54 |
-| offset 3, f = 0 | 9.92 ± 3.18 | 3.70 ± 2.73 | -83.30 ± 5.22 | -22.73 ± 15.01 | 8.40 ± 3.07 | 2.93 ± 2.69 | 1.51 ± 0.24 | 0.77 ± 0.11 | 0.00 ± 0.00 | 0.00 ± 0.00 | 14.22 | 12.22 | 0.70 | 0.30 |
-| offset 3, f = 0.4 | 11.31 ± 3.67 | 5.19 ± 3.08 | -81.90 ± 4.76 | -21.23 ± 15.78 | 9.35 ± 3.53 | 4.37 ± 3.06 | 1.95 ± 0.21 | 0.82 ± 0.11 | 0.00 ± 0.00 | 0.00 ± 0.00 | 16.42 | 13.76 | 0.69 | 0.38 |
-| offset 3, f = 0.8 | 21.99 ± 3.21 | 3.99 ± 2.95 | -71.22 ± 5.61 | -22.44 ± 14.91 | 20.12 ± 3.16 | 3.29 ± 2.93 | 1.87 ± 0.18 | 0.69 ± 0.08 | 0.00 ± 0.00 | 0.00 ± 0.00 | 14.34 | 13.17 | 1.53 | 0.30 |
+| Setting | Net v6 | Net v8 | Δ net v6 | Δ net v8 | Median net v6 | Median net v8 | P5 net v6 | P5 net v8 | Gross v6 | Gross v8 | Rebates v6 | Rebates v8 | Fees v6 | Fees v8 | SD net v6 | SD net v8 | Mean/SD v6 | Mean/SD v8 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| offset 0, f = 0 (baseline) | 91.29 ± 3.07 | 39.09 ± 5.90 | 0 | 0 | 89.55 | 50.63 | 56.91 | -6.06 | 25.30 ± 2.75 | -50.12 ± 6.59 | 65.98 ± 1.74 | 89.22 ± 1.78 | 0.00 ± 0.00 | 0.00 ± 0.00 | 23.74 | 45.70 | 3.84 | 0.86 |
+| offset 0, f = 0.4 | 51.50 ± 3.66 | -5.87 ± 6.67 | -39.79 ± 4.81 | -44.96 ± 8.15 | 51.74 | 6.76 | 1.25 | -98.43 | -7.50 ± 3.85 | -89.70 ± 7.50 | 59.00 ± 1.70 | 83.83 ± 1.78 | 0.00 ± 0.00 | 0.00 ± 0.00 | 28.31 | 51.66 | 1.82 | -0.11 |
+| offset 0, f = 0.8 | -28.71 ± 4.81 | -82.80 ± 5.21 | -120.00 ± 5.34 | -121.90 ± 8.20 | -27.20 | -78.04 | -89.15 | -165.44 | -82.37 ± 5.06 | -152.31 ± 6.27 | 53.66 ± 1.92 | 69.50 ± 1.97 | 0.00 ± 0.00 | 0.00 ± 0.00 | 37.22 | 40.38 | -0.77 | -2.05 |
+| offset 1, f = 0 | 28.20 ± 2.71 | 24.58 ± 1.68 | -63.09 ± 4.32 | -14.51 ± 5.94 | 27.69 | 24.80 | -1.61 | 3.47 | 12.27 ± 2.66 | 10.82 ± 1.66 | 15.93 ± 0.57 | 13.76 ± 0.45 | 0.00 ± 0.00 | 0.00 ± 0.00 | 20.97 | 13.00 | 1.34 | 1.89 |
+| offset 1, f = 0.4 | 19.10 ± 3.19 | 17.75 ± 2.84 | -72.19 ± 4.40 | -21.35 ± 6.42 | 18.38 | 16.19 | -23.49 | -10.44 | 3.55 ± 3.12 | 3.87 ± 2.76 | 15.54 ± 0.54 | 13.87 ± 0.44 | 0.00 ± 0.00 | 0.00 ± 0.00 | 24.73 | 22.01 | 0.77 | 0.81 |
+| offset 1, f = 0.8 | -6.08 ± 4.04 | -1.79 ± 2.53 | -97.37 ± 4.64 | -40.89 ± 6.35 | -5.72 | -0.10 | -52.45 | -38.24 | -22.02 ± 4.02 | -15.53 ± 2.44 | 15.94 ± 0.57 | 13.74 ± 0.42 | 0.00 ± 0.00 | 0.00 ± 0.00 | 31.31 | 19.61 | -0.19 | -0.09 |
+| offset 2, f = 0 | 14.04 ± 2.70 | 5.15 ± 1.60 | -77.25 ± 3.95 | -33.95 ± 5.94 | 13.68 | 5.52 | -14.29 | -12.24 | 9.32 ± 2.62 | 2.87 ± 1.55 | 4.72 ± 0.28 | 2.28 ± 0.15 | 0.00 ± 0.00 | 0.00 ± 0.00 | 20.89 | 12.41 | 0.67 | 0.41 |
+| offset 2, f = 0.4 | 11.58 ± 2.56 | -1.11 ± 1.59 | -79.71 ± 4.13 | -40.20 ± 6.11 | 12.37 | 0.34 | -19.95 | -20.13 | 7.18 ± 2.48 | -3.66 ± 1.60 | 4.39 ± 0.26 | 2.55 ± 0.16 | 0.00 ± 0.00 | 0.00 ± 0.00 | 19.81 | 12.29 | 0.58 | -0.09 |
+| offset 2, f = 0.8 | 2.89 ± 3.50 | 7.53 ± 1.77 | -88.39 ± 4.76 | -31.57 ± 5.97 | 7.79 | 6.08 | -50.07 | -13.67 | -2.19 ± 3.47 | 4.99 ± 1.73 | 5.09 ± 0.26 | 2.54 ± 0.13 | 0.00 ± 0.00 | 0.00 ± 0.00 | 27.14 | 13.69 | 0.11 | 0.55 |
+| offset 3, f = 0 | 5.72 ± 1.71 | -1.22 ± 1.80 | -85.56 ± 3.41 | -40.32 ± 6.26 | 3.91 | 0.00 | -10.94 | -28.24 | 4.10 ± 1.69 | -2.05 ± 1.81 | 1.62 ± 0.15 | 0.82 ± 0.06 | 0.00 ± 0.00 | 0.00 ± 0.00 | 13.22 | 13.96 | 0.43 | -0.09 |
+| offset 3, f = 0.4 | 8.34 ± 1.90 | 3.63 ± 1.87 | -82.95 ± 3.37 | -35.46 ± 6.72 | 9.25 | 4.80 | -19.40 | -18.37 | 6.61 ± 1.84 | 2.83 ± 1.85 | 1.73 ± 0.12 | 0.80 ± 0.06 | 0.00 ± 0.00 | 0.00 ± 0.00 | 14.73 | 14.47 | 0.57 | 0.25 |
+| offset 3, f = 0.8 | 15.14 ± 3.01 | 4.43 ± 1.98 | -76.14 ± 4.34 | -34.66 ± 6.48 | 11.25 | 2.95 | -14.99 | -18.61 | 13.33 ± 2.95 | 3.62 ± 1.96 | 1.82 ± 0.12 | 0.82 ± 0.06 | 0.00 ± 0.00 | 0.00 ± 0.00 | 23.28 | 15.31 | 0.65 | 0.29 |
 
 **G. Offset x informed flow: activity**
 
 | Setting | Fills/h v6 | Fills/h v8 | Δ fills v6 | Δ fills v8 | Shares v6 | Shares v8 | Net/share $ v6 | Net/share $ v8 | Net/share ticks v6 | Net/share ticks v8 |
 |---|---|---|---|---|---|---|---|---|---|---|
-| offset 0, f = 0 (baseline) | 333.8 ± 12.3 | 494.3 ± 14.8 | 0 | 0 | 30,924 ± 1,134 | 45,348 ± 1,346 | 0.00305 ± 0.00014 | 0.00065 ± 0.00030 | 0.305 ± 0.014 | 0.065 ± 0.030 |
-| offset 0, f = 0.4 | 327.1 ± 14.9 | 450.8 ± 19.2 | -6.7 ± 16.4 | -43.5 ± 22.9 | 30,247 ± 1,366 | 41,545 ± 1,765 | 0.00173 ± 0.00013 | -0.00064 ± 0.00035 | 0.173 ± 0.013 | -0.064 ± 0.035 |
-| offset 0, f = 0.8 | 298.9 ± 18.2 | 391.2 ± 20.7 | -34.9 ± 20.8 | -103.1 ± 23.3 | 27,741 ± 1,691 | 35,990 ± 1,880 | -0.00087 ± 0.00025 | -0.00230 ± 0.00027 | -0.087 ± 0.025 | -0.230 ± 0.027 |
-| offset 1, f = 0 | 87.0 ± 5.1 | 71.0 ± 4.1 | -246.8 ± 11.2 | -423.3 ± 16.5 | 8,376 ± 478 | 6,721 ± 373 | 0.00313 ± 0.00045 | 0.00367 ± 0.00051 | 0.313 ± 0.045 | 0.367 ± 0.051 |
-| offset 1, f = 0.4 | 89.5 ± 4.4 | 79.5 ± 4.7 | -244.2 ± 12.2 | -414.9 ± 14.2 | 8,608 ± 417 | 7,522 ± 448 | 0.00293 ± 0.00074 | 0.00170 ± 0.00047 | 0.293 ± 0.074 | 0.170 ± 0.047 |
-| offset 1, f = 0.8 | 84.1 ± 6.0 | 68.8 ± 3.3 | -249.7 ± 14.1 | -425.4 ± 14.1 | 8,094 ± 590 | 6,458 ± 292 | -0.00132 ± 0.00093 | 0.00009 ± 0.00065 | -0.132 ± 0.093 | 0.009 ± 0.065 |
-| offset 2, f = 0 | 23.6 ± 3.0 | 10.9 ± 1.0 | -310.2 ± 11.2 | -483.4 ± 14.8 | 2,293 ± 286 | 1,061 ± 96 | 0.00753 ± 0.00272 | 0.00610 ± 0.00186 | 0.753 ± 0.272 | 0.610 ± 0.186 |
-| offset 2, f = 0.4 | 25.9 ± 2.2 | 12.9 ± 1.3 | -307.9 ± 11.9 | -481.4 ± 14.5 | 2,530 ± 223 | 1,257 ± 127 | 0.00713 ± 0.00152 | 0.00069 ± 0.00270 | 0.713 ± 0.152 | 0.069 ± 0.270 |
-| offset 2, f = 0.8 | 25.7 ± 2.0 | 13.3 ± 1.2 | -308.1 ± 12.5 | -480.9 ± 14.9 | 2,517 ± 198 | 1,291 ± 119 | 0.00174 ± 0.00172 | 0.00829 ± 0.00311 | 0.174 ± 0.172 | 0.829 ± 0.311 |
-| offset 3, f = 0 | 7.7 ± 1.2 | 3.9 ± 0.6 | -326.1 ± 12.2 | -490.4 ± 14.7 | 757 ± 120 | 383 ± 54 | 0.00953 ± 0.00662 | -0.00047 ± 0.01015 | 0.953 ± 0.662 | -0.047 ± 1.015 |
-| offset 3, f = 0.4 | 9.9 ± 1.1 | 4.2 ± 0.6 | -323.9 ± 12.2 | -490.1 ± 14.7 | 977 ± 106 | 410 ± 56 | 0.00922 ± 0.00473 | 0.01017 ± 0.00825 | 0.922 ± 0.473 | 1.017 ± 0.825 |
-| offset 3, f = 0.8 | 9.6 ± 0.9 | 3.5 ± 0.4 | -324.2 ± 12.5 | -490.8 ± 14.8 | 937 ± 89 | 347 ± 41 | 0.02588 ± 0.00451 | 0.00411 ± 0.01265 | 2.588 ± 0.451 | 0.411 ± 1.265 |
+| offset 0, f = 0 (baseline) | 356.2 ± 9.3 | 486.5 ± 9.8 | 0 | 0 | 32,992 ± 871 | 44,608 ± 892 | 0.00281 ± 0.00008 | 0.00094 ± 0.00013 | 0.281 ± 0.008 | 0.094 ± 0.013 |
+| offset 0, f = 0.4 | 318.3 ± 9.1 | 455.3 ± 9.6 | -37.8 ± 13.0 | -31.2 ± 13.2 | 29,500 ± 849 | 41,916 ± 891 | 0.00180 ± 0.00012 | -0.00007 ± 0.00015 | 0.180 ± 0.012 | -0.007 ± 0.015 |
+| offset 0, f = 0.8 | 288.7 ± 10.2 | 377.5 ± 10.8 | -67.5 ± 13.8 | -108.9 ± 14.1 | 26,832 ± 958 | 34,752 ± 984 | -0.00117 ± 0.00024 | -0.00238 ± 0.00014 | -0.117 ± 0.024 | -0.238 ± 0.014 |
+| offset 1, f = 0 | 82.8 ± 2.9 | 72.6 ± 2.5 | -273.4 ± 9.8 | -413.9 ± 10.0 | 7,966 ± 284 | 6,880 ± 227 | 0.00366 ± 0.00031 | 0.00374 ± 0.00023 | 0.366 ± 0.031 | 0.374 ± 0.023 |
+| offset 1, f = 0.4 | 81.0 ± 2.9 | 73.2 ± 2.3 | -275.1 ± 9.1 | -413.3 ± 9.7 | 7,772 ± 270 | 6,937 ± 222 | 0.00246 ± 0.00039 | 0.00260 ± 0.00040 | 0.246 ± 0.039 | 0.260 ± 0.040 |
+| offset 1, f = 0.8 | 82.5 ± 2.9 | 72.8 ± 2.2 | -273.7 ± 9.9 | -413.6 ± 9.9 | 7,968 ± 283 | 6,869 ± 211 | -0.00090 ± 0.00048 | -0.00045 ± 0.00039 | -0.090 ± 0.048 | -0.045 ± 0.039 |
+| offset 2, f = 0 | 24.2 ± 1.5 | 11.7 ± 0.7 | -332.0 ± 9.3 | -474.8 ± 9.8 | 2,360 ± 141 | 1,138 ± 73 | 0.00590 ± 0.00115 | 0.00348 ± 0.00133 | 0.590 ± 0.115 | 0.348 ± 0.133 |
+| offset 2, f = 0.4 | 22.4 ± 1.4 | 13.2 ± 0.8 | -333.8 ± 9.5 | -473.3 ± 9.7 | 2,197 ± 131 | 1,276 ± 81 | 0.00527 ± 0.00122 | -0.00075 ± 0.00139 | 0.527 ± 0.122 | -0.075 ± 0.139 |
+| offset 2, f = 0.8 | 26.0 ± 1.3 | 13.2 ± 0.6 | -330.1 ± 9.0 | -473.3 ± 9.8 | 2,543 ± 131 | 1,271 ± 64 | 0.00023 ± 0.00132 | 0.00536 ± 0.00145 | 0.023 ± 0.132 | 0.536 ± 0.145 |
+| offset 3, f = 0 | 8.2 ± 0.8 | 4.2 ± 0.3 | -347.9 ± 9.3 | -482.3 ± 9.7 | 812 ± 77 | 412 ± 30 | 0.00679 ± 0.00257 | -0.00567 ± 0.00526 | 0.679 ± 0.257 | -0.567 ± 0.526 |
+| offset 3, f = 0.4 | 8.8 ± 0.6 | 4.1 ± 0.3 | -347.4 ± 9.3 | -482.4 ± 9.8 | 863 ± 60 | 399 ± 28 | 0.00771 ± 0.00280 | 0.00486 ± 0.00579 | 0.771 ± 0.280 | 0.486 ± 0.579 |
+| offset 3, f = 0.8 | 9.2 ± 0.6 | 4.2 ± 0.3 | -347.0 ± 9.4 | -482.3 ± 9.8 | 908 ± 61 | 409 ± 31 | 0.01439 ± 0.00362 | 0.00431 ± 0.00871 | 1.439 ± 0.362 | 0.431 ± 0.871 |
 
 **G. Offset x informed flow: markouts (ticks, + = against the market maker) and risk**
 
 | Setting | Markout 1 s v6 | Markout 1 s v8 | Markout 10 s v6 | Markout 10 s v8 | Markout 60 s v6 | Markout 60 s v8 | Max \|inv\| v6 | Max \|inv\| v8 | Max drawdown $ v6 | Max drawdown $ v8 |
 |---|---|---|---|---|---|---|---|---|---|---|
-| offset 0, f = 0 (baseline) | 0.465 ± 0.022 | 0.616 ± 0.015 | 0.479 ± 0.022 | 0.672 ± 0.031 | 0.498 ± 0.023 | 0.682 ± 0.030 | 353 ± 12 | 368 ± 34 | 13.99 ± 1.09 | 46.93 ± 15.90 |
-| offset 0, f = 0.4 | 0.547 ± 0.015 | 0.658 ± 0.034 | 0.535 ± 0.011 | 0.726 ± 0.033 | 0.563 ± 0.019 | 0.747 ± 0.046 | 371 ± 11 | 387 ± 17 | 23.40 ± 3.46 | 65.82 ± 15.60 |
-| offset 0, f = 0.8 | 0.633 ± 0.028 | 0.726 ± 0.029 | 0.709 ± 0.034 | 0.797 ± 0.032 | 0.787 ± 0.031 | 0.928 ± 0.030 | 416 ± 14 | 356 ± 11 | 47.58 ± 4.00 | 96.64 ± 11.15 |
-| offset 1, f = 0 | 1.130 ± 0.053 | 1.021 ± 0.047 | 1.191 ± 0.062 | 1.111 ± 0.055 | 1.135 ± 0.044 | 1.031 ± 0.071 | 268 ± 15 | 210 ± 8 | 14.05 ± 1.92 | 10.87 ± 2.05 |
-| offset 1, f = 0.4 | 1.170 ± 0.061 | 1.134 ± 0.046 | 1.192 ± 0.079 | 1.169 ± 0.041 | 1.209 ± 0.075 | 1.199 ± 0.047 | 293 ± 17 | 224 ± 11 | 16.39 ± 2.60 | 16.04 ± 1.92 |
-| offset 1, f = 0.8 | 1.143 ± 0.055 | 1.119 ± 0.056 | 1.225 ± 0.074 | 1.213 ± 0.067 | 1.421 ± 0.084 | 1.346 ± 0.072 | 349 ± 25 | 226 ± 11 | 34.98 ± 6.31 | 18.86 ± 3.25 |
-| offset 2, f = 0 | 1.679 ± 0.175 | 1.932 ± 0.104 | 1.675 ± 0.151 | 1.826 ± 0.134 | 1.638 ± 0.171 | 1.825 ± 0.220 | 203 ± 12 | 140 ± 12 | 11.23 ± 1.14 | 7.18 ± 1.08 |
-| offset 2, f = 0.4 | 1.992 ± 0.072 | 2.190 ± 0.164 | 1.964 ± 0.113 | 2.032 ± 0.231 | 1.852 ± 0.105 | 2.127 ± 0.276 | 239 ± 20 | 168 ± 13 | 13.15 ± 2.13 | 16.42 ± 2.66 |
-| offset 2, f = 0.8 | 1.939 ± 0.104 | 1.770 ± 0.107 | 1.970 ± 0.144 | 1.755 ± 0.166 | 1.958 ± 0.126 | 1.959 ± 0.210 | 211 ± 17 | 153 ± 12 | 18.53 ± 2.89 | 11.44 ± 1.52 |
-| offset 3, f = 0 | 2.663 ± 0.217 | 2.835 ± 0.298 | 2.524 ± 0.262 | 2.861 ± 0.363 | 2.288 ± 0.275 | 3.088 ± 0.622 | 133 ± 15 | 136 ± 18 | 9.92 ± 1.67 | 12.16 ± 1.93 |
-| offset 3, f = 0.4 | 2.621 ± 0.154 | 3.016 ± 0.385 | 2.555 ± 0.180 | 2.989 ± 0.354 | 2.340 ± 0.245 | 2.314 ± 0.339 | 157 ± 13 | 139 ± 13 | 13.63 ± 2.06 | 11.64 ± 1.59 |
-| offset 3, f = 0.8 | 2.913 ± 0.185 | 3.386 ± 0.400 | 2.528 ± 0.194 | 3.229 ± 0.497 | 1.836 ± 0.243 | 2.530 ± 0.472 | 187 ± 21 | 114 ± 13 | 11.97 ± 1.74 | 14.06 ± 2.53 |
+| offset 0, f = 0 (baseline) | 0.506 ± 0.013 | 0.594 ± 0.010 | 0.507 ± 0.014 | 0.645 ± 0.015 | 0.535 ± 0.015 | 0.649 ± 0.014 | 359 ± 7 | 345 ± 14 | 16.53 ± 1.31 | 33.52 ± 5.93 |
+| offset 0, f = 0.4 | 0.529 ± 0.012 | 0.643 ± 0.014 | 0.547 ± 0.016 | 0.687 ± 0.015 | 0.570 ± 0.014 | 0.691 ± 0.019 | 376 ± 8 | 350 ± 9 | 24.30 ± 2.35 | 44.39 ± 5.81 |
+| offset 0, f = 0.8 | 0.645 ± 0.018 | 0.732 ± 0.017 | 0.740 ± 0.020 | 0.791 ± 0.017 | 0.850 ± 0.022 | 0.910 ± 0.018 | 433 ± 12 | 352 ± 7 | 55.86 ± 3.80 | 92.45 ± 5.17 |
+| offset 1, f = 0 | 1.091 ± 0.029 | 1.051 ± 0.022 | 1.100 ± 0.034 | 1.077 ± 0.028 | 1.102 ± 0.030 | 1.044 ± 0.032 | 268 ± 12 | 216 ± 5 | 12.59 ± 1.03 | 10.89 ± 0.92 |
+| offset 1, f = 0.4 | 1.108 ± 0.032 | 1.048 ± 0.024 | 1.140 ± 0.038 | 1.093 ± 0.024 | 1.207 ± 0.037 | 1.125 ± 0.028 | 282 ± 12 | 220 ± 7 | 16.73 ± 1.79 | 13.70 ± 1.12 |
+| offset 1, f = 0.8 | 1.106 ± 0.026 | 1.094 ± 0.025 | 1.202 ± 0.032 | 1.201 ± 0.030 | 1.384 ± 0.038 | 1.352 ± 0.036 | 325 ± 11 | 231 ± 7 | 29.74 ± 2.69 | 20.69 ± 1.83 |
+| offset 2, f = 0 | 1.877 ± 0.074 | 1.843 ± 0.062 | 1.859 ± 0.087 | 1.875 ± 0.089 | 1.824 ± 0.084 | 1.870 ± 0.111 | 199 ± 10 | 146 ± 7 | 11.87 ± 0.96 | 9.02 ± 0.91 |
+| offset 2, f = 0.4 | 1.923 ± 0.067 | 2.093 ± 0.084 | 1.832 ± 0.086 | 2.129 ± 0.111 | 1.819 ± 0.089 | 2.167 ± 0.138 | 202 ± 11 | 162 ± 9 | 12.56 ± 1.50 | 16.43 ± 1.73 |
+| offset 2, f = 0.8 | 1.993 ± 0.059 | 1.905 ± 0.069 | 1.917 ± 0.067 | 1.944 ± 0.088 | 1.974 ± 0.076 | 2.081 ± 0.115 | 211 ± 9 | 161 ± 9 | 23.16 ± 2.86 | 12.84 ± 1.10 |
+| offset 3, f = 0 | 2.606 ± 0.110 | 2.904 ± 0.146 | 2.524 ± 0.140 | 3.156 ± 0.205 | 2.403 ± 0.144 | 3.201 ± 0.268 | 146 ± 10 | 143 ± 10 | 11.33 ± 1.42 | 13.85 ± 1.62 |
+| offset 3, f = 0.4 | 2.717 ± 0.090 | 3.155 ± 0.175 | 2.553 ± 0.106 | 3.108 ± 0.191 | 2.542 ± 0.168 | 2.590 ± 0.217 | 151 ± 8 | 127 ± 7 | 12.57 ± 1.18 | 11.64 ± 1.25 |
+| offset 3, f = 0.8 | 2.908 ± 0.109 | 3.290 ± 0.194 | 2.546 ± 0.125 | 3.143 ± 0.227 | 2.364 ± 0.154 | 2.759 ± 0.224 | 174 ± 11 | 125 ± 7 | 12.71 ± 1.15 | 15.79 ± 1.58 |
 
 **G. Cost of informed flow at each offset: paired change from f = 0 at the same offset ($ per hour)**
 
 | Offset | Δ net f=0.4 v6 | Δ net f=0.4 v8 | Δ net f=0.8 v6 | Δ net f=0.8 v8 | Δ gross f=0.4 v6 | Δ gross f=0.4 v8 | Δ gross f=0.8 v6 | Δ gross f=0.8 v8 |
 |---|---|---|---|---|---|---|---|---|
-| offset 0 | -41.13 ± 6.68 | -59.63 ± 22.07 | -117.99 ± 7.87 | -112.04 ± 18.52 | -39.78 ± 5.97 | -52.02 ± 24.24 | -111.62 ± 9.86 | -93.33 ± 21.07 |
-| offset 1 | 1.38 ± 7.58 | -9.71 ± 5.24 | -35.10 ± 7.87 | -20.72 ± 5.90 | 0.91 ± 7.48 | -11.32 ± 5.24 | -34.54 ± 7.70 | -20.19 ± 5.82 |
-| offset 2 | -0.35 ± 5.37 | -4.37 ± 2.78 | -11.08 ± 6.03 | 3.41 ± 4.03 | -0.83 ± 5.31 | -4.76 ± 2.74 | -11.53 ± 5.98 | 2.95 ± 4.15 |
-| offset 3 | 1.39 ± 5.85 | 1.50 ± 4.27 | 12.08 ± 5.27 | 0.29 ± 3.99 | 0.95 ± 5.61 | 1.44 ± 4.23 | 11.72 ± 5.11 | 0.36 ± 3.93 |
+| offset 0 | -39.79 ± 4.81 | -44.96 ± 8.15 | -120.00 ± 5.34 | -121.90 ± 8.20 | -32.81 ± 4.96 | -39.58 ± 9.13 | -107.68 ± 5.71 | -102.19 ± 9.38 |
+| offset 1 | -9.10 ± 4.59 | -6.84 ± 3.24 | -34.28 ± 4.81 | -26.37 ± 3.06 | -8.72 ± 4.36 | -6.95 ± 3.23 | -34.28 ± 4.75 | -26.35 ± 3.04 |
+| offset 2 | -2.46 ± 3.75 | -6.26 ± 2.01 | -11.14 ± 4.00 | 2.38 ± 2.27 | -2.14 ± 3.65 | -6.53 ± 1.99 | -11.51 ± 3.94 | 2.11 ± 2.21 |
+| offset 3 | 2.61 ± 2.62 | 4.86 ± 2.67 | 9.42 ± 3.47 | 5.66 ± 2.51 | 2.51 ± 2.56 | 4.88 ± 2.66 | 9.23 ± 3.43 | 5.66 ± 2.50 |
 
 ### Queue position
 
-Every placed order is bucketed by the number of orders ahead of it at its price when it was placed (`ahead` in `_mm_orders.csv` and `_mm_fills.csv`), pooling all 20 seeds. Filled share = placed orders with at least one fill / placed orders; most of the others were cancelled when the quote moved. The markout standard errors treat fills as independent, so they understate the uncertainty.
+Every placed order is bucketed by the number of orders ahead of it at its price when it was placed (`ahead` in `_mm_orders.csv` and `_mm_fills.csv`), pooling all 60 seeds. Filled share = placed orders with at least one fill / placed orders; most of the others were cancelled when the quote moved. The markout standard errors treat fills as independent, so they understate the uncertainty.
 
-**Being first at a price is not the best place here.** On v6, orders with 0 ahead were filled least often (13.1%) and orders with more than 10 ahead most often (37.6%); on v8, orders with 1-2 ahead fill most often (46.2%). Fills with 1-5 ahead have the worst 1 s markouts (v6 0.64-0.66, v8 0.74-0.76 ticks), and fills with more than 10 ahead the best (v6 0.17, v8 0.42). A likely reason, not checked: an order with 0 ahead usually sits at an empty level, either one a price move has just created or one behind the best because of skew, and such levels are short-lived, while a long queue is a level the market is holding. Under informed flow (f = 0.8), fills with 1-10 ahead become much more adverse (10 s: v6 0.55-0.61 → 0.92-1.05 ticks), while fills with 0 ahead do not (v6 0.57 → 0.37, v8 0.59 → 0.51).
+Fills with more than 10 ahead have the smallest markouts on both markets (1 s: 0.18 on v6, 0.37 on v8), and fills with 1-5 ahead the largest (0.70-0.75). On v6, orders with 0 ahead fill least often (12.6%) and orders with more than 10 ahead most often (36.1%). On v8, orders with 1-2 ahead fill most often (46.6%), and orders with 0 ahead fill far more often than on v6 (37.2%). Under informed flow (f = 0.8), fills with 1-10 ahead become much more adverse (10 s: v6 0.51-0.69 → 0.95-1.09 ticks), while fills with 0 ahead do not (v6 0.53 → 0.40).
 
-**Queue position, baseline: all fills of 20 seeds pooled, bucketed by orders ahead when placed (markout: quantity-weighted mean ± per-fill standard error, ticks)**
+**Check of the 20-seed guess.** The guess was that an order with 0 ahead sits at an empty level, either one a price move has just created or one behind the best because of skew; that such levels are short-lived; and that a long queue is a level the market is holding. To test it, the book's order count at each price is rebuilt from the baseline runs' message files. The rebuilt count equals the simulator's own `ahead` for every one of the 94,442 (v6) and 76,048 (v8) baseline orders, so the rebuild is exact. The result:
+
+- **Empty level: yes, by definition.** Every 0-ahead order was the first order at its price.
+- **Behind the best because of skew: no.** 99.1% (v6) and 99.4% (v8) of 0-ahead fills were at a price that improved the best bid or ask, inside a spread of 2 ticks or more; under 1% were behind the best. The price had been occupied within the previous second for 47% (v6) and 19% (v8) of them; the rest were prices inside a widened spread that nobody had quoted in the last second.
+- **Short-lived: yes, strongly.** After a 0-ahead order is placed, its level lasts a median of 0.010 s on v6 and 0.139 s on v8, and the order itself is repriced or cancelled after a median of 9 ms and 71 ms. That is why so few of them fill, especially on v6. For comparison, the level lasts a median of 0.7-2.1 s after an order with 1-2 ahead, 13-16 s with 3-5 ahead, 40-45 s with 6-10 ahead, and 91-109 s with more than 10 ahead. The 0-ahead orders that did fill were on levels that lasted longer (1.4 s and 4.2 s).
+- **A long queue is a level the market holds: yes.** When an order joined more than 10 others, the level had already existed for a median of 140 s (v6) and 96 s (v8), and it lasted another 55-122 s after the fills.
+
+In plain words, the guess holds except for one part. A 0-ahead quote is a new best price inside a briefly wide spread, not a level behind the best. It is gone within milliseconds, while long queues sit at levels that last minutes, and fills there are the least adversely selected.
+
+**Queue position, baseline: all fills of 60 seeds pooled, bucketed by orders ahead when placed (markout: quantity-weighted mean ± per-fill standard error, ticks)**
 
 | Orders ahead | Placed v6 | Placed v8 | Fills v6 | Fills v8 | Filled share v6 | Filled share v8 | Markout 1 s v6 | Markout 1 s v8 | Markout 10 s v6 | Markout 10 s v8 |
 |---|---|---|---|---|---|---|---|---|---|---|
-| 0 | 10,677 | 6,378 | 1,502 | 2,504 | 13.1% | 35.7% | 0.499 ± 0.031 | 0.486 ± 0.023 | 0.572 ± 0.049 | 0.590 ± 0.048 |
-| 1-2 | 6,631 | 6,313 | 1,882 | 3,092 | 27.2% | 46.2% | 0.663 ± 0.030 | 0.744 ± 0.022 | 0.612 ± 0.044 | 0.784 ± 0.036 |
-| 3-5 | 3,115 | 3,762 | 749 | 1,543 | 23.2% | 39.0% | 0.640 ± 0.047 | 0.760 ± 0.032 | 0.591 ± 0.074 | 0.772 ± 0.051 |
-| 6-10 | 3,846 | 5,174 | 822 | 1,389 | 20.0% | 25.3% | 0.481 ± 0.032 | 0.630 ± 0.036 | 0.551 ± 0.056 | 0.682 ± 0.064 |
-| >10 | 4,259 | 4,462 | 1,721 | 1,358 | 37.6% | 28.7% | 0.173 ± 0.013 | 0.424 ± 0.030 | 0.209 ± 0.024 | 0.519 ± 0.052 |
+| 0 | 35,769 | 18,110 | 4,875 | 7,410 | 12.6% | 37.2% | 0.553 ± 0.019 | 0.480 ± 0.013 | 0.534 ± 0.032 | 0.583 ± 0.025 |
+| 1-2 | 22,677 | 18,537 | 6,215 | 9,169 | 26.1% | 46.6% | 0.712 ± 0.017 | 0.716 ± 0.012 | 0.688 ± 0.029 | 0.742 ± 0.021 |
+| 3-5 | 10,585 | 10,900 | 2,602 | 4,484 | 23.5% | 39.1% | 0.699 ± 0.027 | 0.753 ± 0.018 | 0.660 ± 0.044 | 0.754 ± 0.029 |
+| 6-10 | 12,315 | 15,016 | 2,602 | 4,052 | 20.0% | 25.6% | 0.483 ± 0.021 | 0.626 ± 0.020 | 0.507 ± 0.037 | 0.686 ± 0.033 |
+| >10 | 13,096 | 13,485 | 5,076 | 4,073 | 36.1% | 28.6% | 0.184 ± 0.009 | 0.373 ± 0.015 | 0.234 ± 0.017 | 0.442 ± 0.025 |
 
-**Queue position, informed f = 0.8: all fills of 20 seeds pooled, bucketed by orders ahead when placed (markout: quantity-weighted mean ± per-fill standard error, ticks)**
+**Queue position, informed f = 0.8: all fills of 60 seeds pooled, bucketed by orders ahead when placed (markout: quantity-weighted mean ± per-fill standard error, ticks)**
 
 | Orders ahead | Placed v6 | Placed v8 | Fills v6 | Fills v8 | Filled share v6 | Filled share v8 | Markout 1 s v6 | Markout 1 s v8 | Markout 10 s v6 | Markout 10 s v8 |
 |---|---|---|---|---|---|---|---|---|---|---|
-| 0 | 15,757 | 7,420 | 1,722 | 2,321 | 10.1% | 28.8% | 0.526 ± 0.030 | 0.517 ± 0.025 | 0.368 ± 0.044 | 0.513 ± 0.037 |
-| 1-2 | 7,029 | 5,630 | 1,785 | 2,460 | 24.4% | 41.2% | 0.812 ± 0.030 | 0.942 ± 0.029 | 0.932 ± 0.047 | 1.063 ± 0.038 |
-| 3-5 | 3,593 | 3,496 | 778 | 1,206 | 20.8% | 33.0% | 0.858 ± 0.048 | 0.933 ± 0.038 | 1.050 ± 0.072 | 0.985 ± 0.053 |
-| 6-10 | 4,070 | 4,502 | 688 | 987 | 16.2% | 21.0% | 0.717 ± 0.041 | 0.811 ± 0.039 | 0.916 ± 0.065 | 0.875 ± 0.053 |
-| >10 | 3,478 | 3,391 | 1,006 | 850 | 27.1% | 23.7% | 0.400 ± 0.027 | 0.430 ± 0.028 | 0.624 ± 0.044 | 0.617 ± 0.042 |
+| 0 | 46,926 | 22,226 | 4,978 | 6,742 | 9.8% | 27.8% | 0.536 ± 0.018 | 0.547 ± 0.014 | 0.400 ± 0.029 | 0.523 ± 0.022 |
+| 1-2 | 20,166 | 16,428 | 5,111 | 7,022 | 24.3% | 40.4% | 0.821 ± 0.019 | 0.898 ± 0.016 | 0.974 ± 0.030 | 0.995 ± 0.022 |
+| 3-5 | 10,693 | 10,165 | 2,231 | 3,394 | 20.2% | 32.0% | 0.947 ± 0.032 | 0.969 ± 0.026 | 1.086 ± 0.048 | 0.989 ± 0.034 |
+| 6-10 | 12,013 | 12,891 | 2,048 | 2,807 | 16.4% | 20.8% | 0.736 ± 0.029 | 0.789 ± 0.025 | 0.948 ± 0.044 | 0.878 ± 0.033 |
+| >10 | 10,369 | 10,455 | 2,954 | 2,687 | 26.9% | 24.4% | 0.340 ± 0.015 | 0.491 ± 0.019 | 0.560 ± 0.026 | 0.701 ± 0.027 |
+
+**Queue-position check, baseline: fills by orders ahead when placed, with the price level rebuilt from the message file (times in seconds, medians)**
+
+| Orders ahead | Fills v6 | Fills v8 | First at empty level v6 | First at empty level v8 | Improves best v6 | Improves best v8 | Behind best v6 | Behind best v8 | Emptied ≤1 s before v6 | Emptied ≤1 s before v8 | Level age v6 | Level age v8 | Level life after (fills) v6 | Level life after (fills) v8 | Level life after (placed) v6 | Level life after (placed) v8 | Order life (placed) v6 | Order life (placed) v8 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 0 | 4,875 | 7,410 | 100.0% | 100.0% | 99.1% | 99.4% | 0.9% | 0.6% | 47.3% | 19.1% | - | - | 1.352 | 4.208 | 0.010 | 0.139 | 0.009 | 0.071 |
+| 1-2 | 6,215 | 9,169 | 0.0% | 0.0% | 0.0% | 0.0% | 3.9% | 1.9% | - | - | 0.000 | 0.000 | 2.207 | 3.201 | 0.675 | 2.087 | 0.106 | 0.342 |
+| 3-5 | 2,602 | 4,484 | 0.0% | 0.0% | 0.0% | 0.0% | 11.6% | 4.7% | - | - | 6.088 | 7.265 | 3.777 | 4.388 | 13.422 | 16.023 | 0.217 | 0.937 |
+| 6-10 | 2,602 | 4,052 | 0.0% | 0.0% | 0.0% | 0.0% | 8.7% | 5.2% | - | - | 24.531 | 26.181 | 19.131 | 14.046 | 39.705 | 45.153 | 0.313 | 1.285 |
+| >10 | 5,076 | 4,073 | 0.0% | 0.0% | 0.0% | 0.0% | 2.0% | 2.2% | - | - | 140.178 | 95.839 | 122.022 | 54.726 | 109.389 | 91.353 | 6.511 | 4.308 |
 
 ### Market impact
 
-These runs use the same seeds with and without the baseline market maker. Background trades (trades not involving the market maker) per second fall by 5.5% on v6 (-0.078 ± 0.054) and 3.7% on v8 (-0.061 ± 0.039). All trades rise by 1.1% and 4.6%, and mid moves change by +5.8% and -4.5%. None of these changes is more than 2 standard errors; the largest is v8's rise in all trades, at 1.9. The market maker takes part in about 6.5% (v6) and 7.9% (v8) of all trades, and its fills partly replace trades the background would have made with other resting orders. Pairing barely narrows the errors (v6 background trades: ±0.054 paired against ±0.063 unpaired), which shows how quickly the background diverges once the market maker trades.
+These runs use the same seeds with and without the baseline market maker. All trades rise by 5.8% on v6 (+0.082 ± 0.027 per second) and 4.0% on v8 (+0.067 ± 0.030), both significant. Background trades (trades not involving the market maker) fall by 4.1% on v8 (-0.068 ± 0.028, significant) and by 1.2% on v6 (within noise). Mid moves rise by 16.3% on v6 (+45.7 ± 11.9 an hour, 3.8 standard errors) and fall by 4.1% on v8 (within noise). The market maker takes part in about 6.7% (v6) and 7.9% (v8) of all trades. On v8, its fills partly replace trades the background would have made with other resting orders. On v6 they come mostly on top, and the mid moves more often, consistent with the market maker's quotes changing the best price inside wide spreads (see Queue position).
 
 **Market impact: no market maker vs baseline market maker (same seeds); Δ = paired difference**
 
 | Statistic | No MM v6 | Baseline MM v6 | Δ v6 | Δ% v6 | No MM v8 | Baseline MM v8 | Δ v8 | Δ% v8 |
 |---|---|---|---|---|---|---|---|---|
-| Background trades per second | 1.417 ± 0.054 | 1.339 ± 0.032 | -0.078 ± 0.054 | -5.5% | 1.658 ± 0.034 | 1.597 ± 0.036 | -0.061 ± 0.039 | -3.7% |
-| All trades per second | 1.417 ± 0.054 | 1.432 ± 0.035 | 0.015 ± 0.055 | +1.1% | 1.658 ± 0.034 | 1.735 ± 0.040 | 0.076 ± 0.041 | +4.6% |
-| Mid moves per hour | 284.0 ± 20.9 | 300.6 ± 17.6 | 16.6 ± 24.1 | +5.8% | 335.8 ± 14.5 | 320.6 ± 14.1 | -15.2 ± 13.4 | -4.5% |
+| Background trades per second | 1.401 ± 0.026 | 1.384 ± 0.022 | -0.017 ± 0.026 | -1.2% | 1.651 ± 0.021 | 1.582 ± 0.021 | -0.068 ± 0.028 | -4.1% |
+| All trades per second | 1.401 ± 0.026 | 1.483 ± 0.024 | 0.082 ± 0.027 | +5.8% | 1.651 ± 0.021 | 1.718 ± 0.023 | 0.067 ± 0.030 | +4.0% |
+| Mid moves per hour | 281.2 ± 10.7 | 326.9 ± 11.6 | 45.7 ± 11.9 | +16.3% | 333.5 ± 8.5 | 319.8 ± 8.1 | -13.7 ± 10.9 | -4.1% |

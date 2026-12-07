@@ -430,3 +430,24 @@
 
 - Market impact of the baseline market maker (paired, same seeds): background trades per second -5.5% (v6) / -3.7% (v8), mid moves +5.8% / -4.5%; no change beyond 2 s.e.
 - Results, tables and conclusions: docs/market-maker.md, "Results".
+
+## Market-maker experiments, 60 seeds (Dec 7)
+- Script: python mm_experiments.py --seeds 60. Same 26 market-maker settings plus no market maker, v6 and v8, seeds 1-60, 3,600 s each: 3,240 runs. The seed count was fixed before any new result was seen.
+- Time: 262.1 s for the runs on a 16-process pool, 4 min 24 s end to end. This includes rebuilding the book from the 120 baseline runs' message files for the queue-position check, and the per-fill tables. An earlier 60-seed run without the per-fill table took 294.8 s (4 min 57 s); its numbers are identical. Seeds 1-20 reproduce the 20-seed entry exactly.
+- Disk: 1.7 GB in data\mm\.
+- New columns: median and 5th percentile of hourly net profit; spread earned and inventory profit; per-fill spread and markout for the policy and latency settings; a queue-position check whose rebuilt order counts match the simulator's orders ahead for 100% of 94,442 (v6) and 76,048 (v8) baseline orders.
+- Baseline, $ per hour, mean ± s.e. (median, P5): net 91.29 ± 3.07 (89.55, 56.91) on v6, 39.09 ± 5.90 (50.63, -6.06) on v8; rebates 65.98 / 89.22; gross trading profit 25.30 / -50.12.
+- Best setting and paired change in net profit from the baseline ($ per hour):
+
+| Experiment | Best v6 | Best v8 | Agree? |
+|---|---|---|---|
+| A. Offset 0-3 | offset 0 (others -63 to -86) | offset 0 (others -15 to -40) | yes (v8 now significant) |
+| B. Eager vs patient tol 1-3 | eager (patient -47 to -50) | patient tol 2 (+18.10 ± 7.29; tol 1 +15.89 ± 6.66) | no |
+| C. Skew 0-2 | 0.25 (+9.81 ± 4.62, now significant) | 0 (+45.52 ± 13.12, at the inventory limit; 0.25 +30.06 ± 7.61) | yes: 0.25 beats 0.5, 1-2 hurt |
+| D. Latency 0-200 ms | 0 ms (1 ms -14.92 ± 4.38) | 1 ms (+13.35 ± 7.36, within noise) | 50 ms and up hurts on both; 1-20 ms costs on v6 only |
+| E. Informed f 0-0.8 | f = 0 (f = 0.8 -120.00 ± 5.34) | f = 0 (f = 0.8 -121.90 ± 8.20) | yes |
+| F. Rebate 0 / 0.0020 / 0.0029 | 0.0029 (+29.69 ± 0.78, accounting only) | 0.0029 (+40.15 ± 0.80) | yes |
+| G. Offset x informed | f = 0.8: offset 3 (15.14 ± 3.01) | f = 0.8: offset 2 (7.53 ± 1.77) | yes: wider is better as f grows |
+
+- Verdicts changed from 20 seeds: v8 offsets 1-3 now significantly worse; v8 patient tol 2 now significantly better than eager; v6 skew 0.25 now significantly better than 0.5; v8 5 ms no longer significantly better (one v8 5 ms hour, seed 59, lost 684.65); v8 50 ms now significantly worse; at offset 3 the gain from f = 0.8 is now significant on both markets; the market maker now significantly adds trades on both markets (+5.8% / +4.0%). Full list in docs/market-maker.md, "Results".
+- Results, tables and conclusions: docs/market-maker.md, "Results".
