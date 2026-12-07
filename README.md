@@ -32,6 +32,22 @@ Measured on one laptop (AMD Ryzen 7 7435HS, g++ `-O2`, Windows), single-threaded
 - Queue order decides the match only when one cent is a large step: at $27-135 the spread is one cent and queues are long, which is why SPY is lowest at 80.1%. [Five stocks](docs/real-data.md#five-stocks)
 - Simulator: v6 is the only version that passes all four parts of an acceptance rule fixed before its runs; v7 is a documented negative result (double counting froze the price at 1.6 moves per hour). [Market simulator](docs/simulator.md#market-simulator)
 
+![Matching throughput after each optimization step](docs/figures/fig1_throughput.png)
+
+Matching throughput on `big.txt` after each optimization; the × is each step's same-session speed-up.
+
+![Real-data replay: exact matches and executions on the oldest order](docs/figures/fig2_replay.png)
+
+Where fewer real executions hit the oldest order, fewer replayed IOCs match the real trade.
+
+![Market maker: net profit against quote offset under informed flow](docs/figures/fig5_offset_informed.png)
+
+Market maker: the best quote offset widens as informed flow grows, on both simulator versions.
+
+![Two market makers: speed race](docs/figures/fig6_speed_race.png)
+
+Two competing market makers: the faster one wins every race, by more on v8.
+
 ## Architecture
 
 - **Engine**: `orderbook.h` / `orderbook.cpp` (the `OrderBook` class: one array slot per price, a preallocated node pool, cancel lookup by order id) and `main.cpp` (reads commands, times matching, prints trades and the book). [Design](docs/design.md#design)
@@ -65,6 +81,7 @@ On Windows, use `py` if `python` is not found. Benchmarks, the real-data replay 
 - [docs/simulator.md](docs/simulator.md): the market simulator, its eight versions, acceptance rule and validation
 - [docs/market-maker.md](docs/market-maker.md): the market maker in the simulator, and its fees and rebates
 - [benchmarks.md](benchmarks.md): every benchmark run, with dates and raw numbers
+- [docs/figures/](docs/figures/): the figures, redrawn from saved results by `py make_figures.py` (needs matplotlib)
 
 ## Limitations
 

@@ -69,6 +69,21 @@ The rows with "-" were added to `validate.py` after the versions with "-" were m
 
 **Verdict on v8.** v8 passes parts 1, 2 and 4 and fails part 3 (0.566 against a lower bound of 0.59). It is closer to real than v6 on two of the three decision statistics, the share of moves that reverse (68.7% against 73.5%, real 46.3%) and the price moves per hour (303 against 245, real 480), and further on the third (the 1-second move, 0.566 against 0.651, real 0.888). It fails part 3, so v6 stays the main version, as the rule fixed before the run says.
 
+![Mid move against resting orders after an execution: real MSFT vs v5, v6 and v8](figures/fig3_adverse.png)
+
+Look at the 1 s point, which part 3 of the rule tests: the real mid has moved 0.888 ticks against the resting order, v6 0.651, v8 0.566 and v5 0.344, and all three versions stay below the real line at every horizon after 0 s.
+
+The plotted values (ticks, mean ± s.e.; real: jackknife over 300 s blocks; simulations: 20 seeds; from `data\sim\adverse_MSFT.txt`):
+
+| Time after the execution | Real MSFT | v5 | v6 | v8 |
+|---|---|---|---|---|
+| 0 s | 0.218 ± 0.018 | 0.245 ± 0.009 | 0.421 ± 0.042 | 0.275 ± 0.013 |
+| 1 s | 0.888 ± 0.065 | 0.344 ± 0.012 | 0.651 ± 0.057 | 0.566 ± 0.026 |
+| 5 s | 0.887 ± 0.066 | 0.392 ± 0.014 | 0.627 ± 0.065 | 0.590 ± 0.028 |
+| 10 s | 0.797 ± 0.070 | 0.415 ± 0.017 | 0.630 ± 0.066 | 0.595 ± 0.031 |
+| 30 s | 0.836 ± 0.138 | 0.427 ± 0.022 | 0.647 ± 0.068 | 0.609 ± 0.040 |
+| 60 s | 0.789 ± 0.426 | 0.450 ± 0.024 | 0.649 ± 0.070 | 0.581 ± 0.034 |
+
 **What v5 does not show.** v5 passes the rule, but partly because two errors offset each other. Its price moves about twice as often as the real one (946-1,062 moves per hour in seeds 1-3, against 472) and reverses the previous move 77% of the time, against 46%: a price that moves too often but keeps undoing its moves happens to end up with roughly the right 10-second std. The likely missing mechanism is re-placement. A real trader who pulls an order after a move usually puts it back at the new price, so liquidity follows the price; in the simulator, a pulled order is simply gone. That thins the levels next to the best (the opposite best right after a move holds 2,090 shares against 5,900), cancels empty the best level far more often than in reality (876 times in seed 1's hour, against 79), and each extra gap brings a burst of refill orders (27 new orders per second against 19.4). v7 measured re-placement and showed how not to add it (see above).
 
 **What v6 does not show.** v6 passes all four parts, but parts 2-4 narrowly (10-second std 0.809 against a lower bound of 0.633; 1-second move 0.651 ± 0.057 against 0.59; 245 moves per hour against 236). Its price now moves too rarely, about half as often as the real one, and still reverses 73.5% of its moves against 46%, so the missing re-placement still shows. The book is deeper than the real one (9,876 shares at the best bid against 7,300). Pieces' sizes do not depend on the queue they hit, so large first pieces sweep small queues at once: the move at the moment of a trade is 0.42 ticks against 0.22, and the move in the following second, after an execution that another same-side order follows, is less than half the real one (0.38 against 0.88 ticks), so part 3 passes partly for the wrong reason. Within a burst the pieces are too one-sided (99% of next orders within 10 ms on the same side, against 92-94%), and same-side clustering from 100 ms to 1 s is missing (54.5% against 74.6%). The model is also calibrated and validated on one stock and one hour of 2012 (MSFT); `calibrate.py` writes parameter files for AAPL and SPY too, but they have not been validated.

@@ -80,6 +80,10 @@ The effect stays small: over the whole hour, 98.4% of IOCs still match the real 
 
 The last three rows follow the real events as converted. For GOOG and INTC they are inflated by the leftover orders described below. MSFT's 22.53 and 2,000.00 are quotes far from the market (it traded near 31); they still fit the engine.
 
+![Exact replays and executions on the oldest live order, five stocks](figures/fig2_replay.png)
+
+Compare the two bars of each stock: where fewer real executions hit the oldest live order (MSFT, SPY, INTC after the correction), fewer IOCs replay exactly, because each skipped order starts a cascade of mismatches through the queue (below).
+
 Only AAPL reaches 95%. There are two root causes, and almost every other mismatch is a knock-on effect of one of them.
 
 **Root cause 1: missing cancels in 10-level files (GOOG, INTC).** A 10-level file only records events within 10 price levels of the best price. An order placed near the best price, which is cancelled after the price has moved more than 10 levels away, never gets its cancel in the file. It stays in the engine's book forever, and when the price comes back the engine trades with it. For example, GOOG #1157 (BUY 100 @ 575.76) is added at 9:36 and never appears in the file again. Later, a real execution at 575.75 becomes a SELL IOC at 575.75 that hits #1157 in the engine, because a sell must take the higher bid first, so the IOC trades at a different price than in reality. New limit orders also cross these leftover orders as they arrive: GOOG #3522 (SELL 100 @ 575.36) traded with an old bid at 575.36 the moment it arrived, so when its real execution came, the engine had nothing left (no fill). The engine made 4,394 trades between two limit orders on GOOG, against 1 on AAPL. The real data shows the same thing without the engine: only 62.1% (GOOG) and 45.6% (INTC) of real executions hit the oldest live order at their price, because the file still shows the leftover orders as live.

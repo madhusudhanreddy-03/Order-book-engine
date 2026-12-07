@@ -66,6 +66,10 @@ These hold on both markets; every difference named is significant on both unless
 6. **Being first at a price means stepping inside a wide spread.** An order with no orders ahead almost always improves the best price inside a spread of 2 ticks or more. Such levels last milliseconds, so those orders rarely fill on v6. Fills from long queues (more than 10 ahead) have the smallest markouts on both markets.
 7. **The market maker adds trades.** All trades rise by 5.8% on v6 and 4.0% on v8. Its effect on background trades and mid moves differs between the markets (see Market impact).
 
+![Profit decomposition of the baseline market maker on v6 and v8](figures/fig4_profit_decomposition.png)
+
+Compare the first two groups with the net: the inventory loss gives back most of the spread earned on v6 and more than all of it on v8, so the rebate is most of v6's net profit and all of v8's (finding 2).
+
 **Where v6 and v8 disagree.**
 
 - **Eager vs patient (answered).** On v6, eager beats patient tol 1-3 by $47-50 an hour (more than 10 standard errors). On v8, patient tol 1 and 2 beat eager by $15.89 ± 6.66 and $18.10 ± 7.29 (2.4-2.5 standard errors), and tol 3 is level with it. An ablation that switches v8's parts off one at a time traces this mainly to v8's re-measured pulls after price moves. They make the price keep moving after a level is swept, and an eager quote at the touch is filled just before those moves. Modelling a replace as a move matters too, and the queue-sized first piece and the same-price priority loss each contribute a little. See [Eager vs patient: what drives the difference](#eager-vs-patient-what-drives-the-difference).
@@ -332,6 +336,10 @@ Protection is not the same as profit. The best offset by net profit:
 
 The best offset widens as informed flow grows, and the markets agree on that pattern. At wide offsets the rebate is a small part of net profit: 12% (v6) and 19% (v8) at offset 3, f = 0.8.
 
+![Net profit against quote offset for informed flow 0, 0.4 and 0.8, v6 and v8](figures/fig5_offset_informed.png)
+
+Follow the ringed marker (the best offset) in each panel as f rises: it moves from offset 0 at f = 0 to offset 3 on v6 and offset 2 on v8 at f = 0.8, where offset 0 loses money on both markets.
+
 **G. Offset x informed flow: profit per hour ($)**
 
 | Setting | Net v6 | Net v8 | Δ net v6 | Δ net v8 | Median net v6 | Median net v8 | P5 net v6 | P5 net v8 | Gross v6 | Gross v8 | Rebates v6 | Rebates v8 | Fees v6 | Fees v8 | SD net v6 | SD net v8 | Mean/SD v6 | Mean/SD v8 |
@@ -559,9 +567,13 @@ These runs use the same seeds with and without the baseline market maker. All tr
 
 The first competition runs used the default `skew_mode=improve` for both market makers. In some hours the price ran away.
 
-**What happens.** On v6 seed 46 with two identical baseline market makers, the price went from $30.92 to $42.59 within about two minutes, and the two lost $9,231 and $8,420 in the hour. Both were short at the same time (the same buying sweeps had hit both). In improve mode a short market maker moves its bid |shift| ticks above its reference bid, the best bid excluding its own order, and that is the other market maker's bid. So at every background event each outbid the other by a few ticks, and each ask was likewise placed above the other's ask. Once no background order was left near the price on the ask side, nothing anchored the two: their bids went from $30.93 to $31.38 in 0.6 s. The background, which places its orders relative to the best quotes, followed. v8 seed 1 (offset 0 against offset 1) shows the same pattern, with the bids rising 4-6 ticks above each other per event.
+**What happens.** On v6 seed 46 with two identical baseline market makers, the price went from $30.92 to $42.59 in about 9 seconds, around minute 50 of the hour, and the two lost $9,231 and $8,420 in the hour. Both were short at the same time (the same buying sweeps had hit both). In improve mode a short market maker moves its bid |shift| ticks above its reference bid, the best bid excluding its own order, and that is the other market maker's bid. So at every background event each outbid the other by a few ticks, and each ask was likewise placed above the other's ask. Once no background order was left near the price on the ask side, nothing anchored the two: their bids went from $30.93 to $31.38 in 0.6 s. The background, which places its orders relative to the best quotes, followed. v8 seed 1 (offset 0 against offset 1) shows the same pattern, with the bids rising 4-6 ticks above each other per event.
 
 **The feedback loop.** Each market maker's quote is set relative to the other's, and inventory skew in improve mode places it on the more aggressive side of the other's. Each step is a legal reaction to the book, and nothing outside the two market makers stops the walk: the background has no fundamental value, and a market maker does not notice that the price has left every other reference. With one market maker there is no loop, because its reference is the background only.
+
+![v6 seed 46 with two market makers: price and inventories in improve and retreat mode](figures/fig7_runaway.png)
+
+Look at minute 50 in the left column: both market makers are short (about 900 shares each) as the price jumps from $30.92 to $42.59 in about 9 s, while the same hour in retreat mode (right) has neither the jump nor the inventory. In this hour the two market makers lose $9,231.05 and $8,420.48 in improve mode and earn $21.28 and $16.73 in retreat mode, where the per-second mid stays within a range of 17 ticks (`data\mm\compete\{improve,retreat}\v6\two\s46_mm_pnl.csv` and `s46_mm2_pnl.csv`).
 
 **How often.** Hours with a mid range (the first market maker's per-second mid, highest minus lowest in the hour) of more than 150 ticks, among the 600 hours per market with one market maker and the 600 with two (all experiments below; improve mode = the default behaviour):
 
@@ -607,6 +619,10 @@ For no, one and two market makers the script measures the market with `calibrate
 - **How.** Queue priority: the faster one gets 16-22 more fills an hour on v6 and 33-40 on v8, so $2.5-4 (v6) and $5-7 (v8) more rebate; the rest is a slightly better trading result. The markouts of the two are the same within 0.01 ticks. In retreat mode a delayed quote rarely crosses the book: the slower one takes liquidity at most 3 times an hour, and the two trade with each other at most 0.2 times an hour.
 - **Speed matters only against a competitor.** Alone, latency costs nothing detectable in retreat mode: 1 ms -$6.44 ± 3.86 and 5 ms -$6.50 ± 4.95 on v6, +$1.86 ± 4.34 and -$1.94 ± 3.92 on v8. Against a competitor at 0 ms, being 1 ms behind costs $4.54 (v6) and $8.08 (v8), both significant.
 - **Two at different speeds earn more together than one alone.** With different latencies the total of the two exceeds one market maker alone by $25-27 (v6) and $23-44 (v8), all significant; two equally fast ones make about what one makes alone (+$3.38 and +$15.57, within noise). The simulator does not show why; it was not isolated.
+
+![Speed race: profit of the faster minus the slower market maker, retreat mode](figures/fig6_speed_race.png)
+
+Every bar except the equal-latency pair is above zero by more than its error bar, with and without informed flow, and in every race the v8 bar is 1.5-2.3 times the v6 bar.
 
 **3. Eager vs patient tol 2, head to head.** Eager wins: +$12.60 ± 3.12 (v6) and +$19.17 ± 3.82 (v8), close to the gap when each runs alone in retreat mode (+$17.41 ± 4.75 and +$19.50 ± 3.97). The markets agree. Both lose against being alone (eager $23 and $13, patient $18 and $13). In retreat mode eager beats patient alone on v8 too, unlike improve mode, where patient wins on v8 by $18.10 ± 7.29 (see [B. Policy](#b-policy)): v8's preference for patient quoting holds only with improve-mode skew.
 

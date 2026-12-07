@@ -163,6 +163,10 @@ Load time is lower than in Finding 7 (0.336 s) because input is now read line by
 
 Max latency is not listed because it varies widely between runs (see `benchmarks.md`).
 
+![Matching throughput on big.txt after each optimization step](figures/fig1_throughput.png)
+
+Read the × above each bar, the speed-up over the build before it measured in the same session; the bar heights come from different days and carry about 10% drift.
+
 Findings 1-5 were measured on earlier versions of the engine (`std::list` price levels and a hash map for cancels) and keep the numbers measured at the time.
 
 **Finding 1: container growth caused millisecond spikes.** At first, the max latency was about 6.4 ms. The cause was the trades vector reallocating and the id hash map rehashing inside the timed loop, so one unlucky order paid for copying everything. Reserving capacity before matching fixed it.

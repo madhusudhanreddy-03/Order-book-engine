@@ -3,16 +3,17 @@
 and check the market maker's accounting.
 
 Python 3 standard library only. Build first with CMake (see README.md).
-Runs build/sim, seed 1, for 600 simulated seconds, sixteen times: with
+Runs build/sim, seed 1, for 600 simulated seconds, seventeen times: with
 tests/sim_MSFT_v4.params, tests/sim_MSFT_v5.params, tests/sim_MSFT_v6.params,
 tests/sim_MSFT_v7.params and tests/sim_MSFT_v8.params, each without and with
 the market maker (different market maker settings in the runs), plus two v6
 runs with the 2012 Nasdaq fees (rebate=0.0029 take_fee=0.0030), the second
 also with the informed-flow stress test at its upper level f_max = 0.8
-(informed.py), plus four runs with two market makers (mm2=1 and mm2_ options):
+(informed.py), plus five runs with two market makers (mm2=1 and mm2_ options):
 two identical eager ones on v6 (latency 0) and on v8 (both 1 ms, with fees),
-and an eager one (5 ms, base rebate) against a patient one (50 ms, high-tier
-rebate) on v6 and v8. For
+an eager one (5 ms, base rebate) against a patient one (50 ms, high-tier
+rebate) on v6 and v8, and two eager ones with skew_mode=retreat (0 and 1 ms,
+with fees) on v6. For
 every run it feeds <prefix>_orders.txt to build/ob and build/brute and
 compares their TRADE lines, in order, with <prefix>_trades.txt (the trades the
 simulator got from the OrderBook class). Messages only the engines print
@@ -23,8 +24,8 @@ informed=0) gives byte-identical output to passing no market maker arguments,
 that rebate=0 take_fee=0 informed=0 give byte-identical output (all six files
 and stderr) to leaving them out in the market maker runs without fees (with
 one market maker also mm2=0 with other mm2_ settings; with two also
-mm2_rebate=0 mm2_take_fee=0), and, for each market maker of the market maker
-runs, that:
+mm2_rebate=0 mm2_take_fee=0; skew_mode=improve, the default, is given too),
+and, for each market maker of the market maker runs, that:
   - the fills in <prefix>_mm_fills.csv (the second market maker:
     <prefix>_mm2_fills.csv, and likewise for its other files and its mm2:
     lines on stderr) are exactly the trades in <prefix>_trades.txt that
@@ -75,9 +76,9 @@ MM_PATIENT = ["mm=1", "offset=0", "size=100", "skew=0.2", "limit=300", "policy=p
 FEES = ["rebate=0.0029", "take_fee=0.0030"]
 SIGMA = "sigma=0.4004"  # real MSFT 10-second mid std 1.2663 / sqrt(10), see informed.py
 INFORMED_MAX = ["informed=0.8", SIGMA]  # stress test, not part of the validated simulator; its upper level f_max from informed.py
-ZERO = ["rebate=0", "take_fee=0", "informed=0", SIGMA]
-MM2_OFF = ["mm2=0", "mm2_offset=2", "mm2_policy=patient", "mm2_tol=1", "mm2_latency=3", "mm2_rebate=0.0029"]
-MM2_ZERO = ["mm2_rebate=0", "mm2_take_fee=0"]
+ZERO = ["rebate=0", "take_fee=0", "informed=0", SIGMA, "skew_mode=improve"]
+MM2_OFF = ["mm2=0", "mm2_offset=2", "mm2_policy=patient", "mm2_tol=1", "mm2_latency=3", "mm2_rebate=0.0029", "mm2_skew_mode=retreat"]
+MM2_ZERO = ["mm2_rebate=0", "mm2_take_fee=0", "mm2_skew_mode=improve"]
 
 
 def second(opts):
@@ -88,6 +89,7 @@ def second(opts):
 MM2_EAGER_EAGER = MM_EAGER + second(MM_EAGER)
 MM2_EAGER_EAGER_LATENCY = MM_EAGER + ["latency=1", "rebate=0.0020", "take_fee=0.0030"] + second(MM_EAGER + ["latency=1", "rebate=0.0020", "take_fee=0.0030"])
 MM2_EAGER_PATIENT = MM_EAGER + ["latency=5", "rebate=0.0020", "take_fee=0.0030"] + second(MM_PATIENT + FEES)
+MM2_RETREAT = MM_EAGER + ["skew_mode=retreat", "rebate=0.0020", "take_fee=0.0030"] + second(MM_EAGER + ["skew_mode=retreat", "latency=1", "rebate=0.0020", "take_fee=0.0030"])
 RUNS = [
     ("v4", "sim_MSFT_v4.params", []),
     ("v5", "sim_MSFT_v5.params", []),
@@ -105,8 +107,9 @@ RUNS = [
     ("v8_mm2_eager_eager_latency_fees", "sim_MSFT_v8.params", MM2_EAGER_EAGER_LATENCY),
     ("v6_mm2_eager_patient_latency_fees", "sim_MSFT_v6.params", MM2_EAGER_PATIENT),
     ("v8_mm2_eager_patient_latency_fees", "sim_MSFT_v8.params", MM2_EAGER_PATIENT),
+    ("v6_mm2_retreat_latency_fees", "sim_MSFT_v6.params", MM2_RETREAT),
 ]
-MM_OFF = ["mm=0", "offset=2", "size=50", "skew=1", "limit=10", "policy=patient", "tol=3", "latency=7"] + FEES + ["informed=0", SIGMA] + MM2_OFF
+MM_OFF = ["mm=0", "offset=2", "size=50", "skew=1", "skew_mode=retreat", "limit=10", "policy=patient", "tol=3", "latency=7"] + FEES + ["informed=0", SIGMA] + MM2_OFF
 OUTPUTS = ["_orders.txt", "_trades.txt", "_message.csv"]
 MM_OUTPUTS = OUTPUTS + ["_mm_orders.csv", "_mm_pnl.csv", "_mm_fills.csv"]
 MM2_OUTPUTS = MM_OUTPUTS + ["_mm2_orders.csv", "_mm2_pnl.csv", "_mm2_fills.csv"]
@@ -402,7 +405,7 @@ def main():
                 failed += 1
                 continue
             outputs = MM2_OUTPUTS if two else MM_OUTPUTS
-            zero_text = "rebate=0 take_fee=0 informed=0 " + ("mm2_rebate=0 mm2_take_fee=0" if two else "(and mm2=0 with other mm2_ settings)")
+            zero_text = "rebate=0 take_fee=0 informed=0 skew_mode=improve " + ("mm2_rebate=0 mm2_take_fee=0 mm2_skew_mode=improve" if two else "(and mm2=0 with other mm2_ settings)")
             same = [Path(f"{prefix}{s}").read_bytes() == Path(f"{zero_prefix}{s}").read_bytes() for s in outputs]
             if all(same) and zero_stderr == stderr:
                 print(f"PASS {label}: {zero_text} output is byte-identical to leaving them out")
