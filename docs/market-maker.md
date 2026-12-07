@@ -1,6 +1,6 @@
 # Market maker
 
-The market maker is an optional agent inside `sim.cpp`, turned on with `mm=1` and `key=value` settings: `offset`, `size`, `skew`, `limit`, `policy` (`eager` or `patient`), `tol` and `latency`. It writes `<prefix>_mm_orders.csv`, `<prefix>_mm_fills.csv` (with the mid 1, 10 and 60 s after each fill, and whether the fill was as taker) and `<prefix>_mm_pnl.csv` (one row per simulated second), and prints a summary on stderr. `sim_check.py` checks that its fills are exactly the engine's trades with its orders, and that its accounting is exact (see [Market simulator](simulator.md#market-simulator)).
+The market maker is an optional agent inside `sim.cpp`, turned on with `mm=1` and `key=value` settings: `offset`, `size`, `skew`, `limit`, `policy` (`eager` or `patient`), `tol` and `latency`. It writes `<prefix>_mm_orders.csv`, `<prefix>_mm_fills.csv` (with the mid 1, 10 and 60 s after each fill, and whether the fill was as taker) and `<prefix>_mm_pnl.csv` (one row per simulated second), and prints a summary on stderr. `sim_check.py` checks that its fills are exactly the engine's trades with its orders, and that its accounting is exact (see [Market simulator](simulator.md#market-simulator)). Four diagnostic switches that turn single parts of v8 off (diagnostics, not simulator versions) are described in [Eager vs patient: what drives the difference](#eager-vs-patient-what-drives-the-difference).
 
 ## Fees and rebates
 
@@ -66,18 +66,21 @@ These hold on both markets; every difference named is significant on both unless
 6. **Being first at a price means stepping inside a wide spread.** An order with no orders ahead almost always improves the best price inside a spread of 2 ticks or more. Such levels last milliseconds, so those orders rarely fill on v6. Fills from long queues (more than 10 ahead) have the smallest markouts on both markets.
 7. **The market maker adds trades.** All trades rise by 5.8% on v6 and 4.0% on v8. Its effect on background trades and mid moves differs between the markets (see Market impact).
 
-**Open questions: where v6 and v8 disagree.**
+**Where v6 and v8 disagree.**
 
-1. **Eager vs patient.** On v6, eager beats patient tol 1-3 by $47-50 an hour (more than 10 standard errors). On v8, patient tol 1 and 2 beat eager by $15.89 ± 6.66 and $18.10 ± 7.29 (2.4-2.5 standard errors), and tol 3 is level with it.
-2. **Small latency (1-20 ms).** On v6 it costs $15-45 an hour (3.4-9.4 standard errors). On v8 it has no detectable effect: the means are $5-13 higher than at 0 ms, all within 2 standard errors.
+- **Eager vs patient (answered).** On v6, eager beats patient tol 1-3 by $47-50 an hour (more than 10 standard errors). On v8, patient tol 1 and 2 beat eager by $15.89 ± 6.66 and $18.10 ± 7.29 (2.4-2.5 standard errors), and tol 3 is level with it. An ablation that switches v8's parts off one at a time traces this mainly to v8's re-measured pulls after price moves. They make the price keep moving after a level is swept, and an eager quote at the touch is filled just before those moves. Modelling a replace as a move matters too, and the queue-sized first piece and the same-price priority loss each contribute a little. See [Eager vs patient: what drives the difference](#eager-vs-patient-what-drives-the-difference).
 
-**Why they differ (measured, but the cause in the order flow is not isolated).** The per-fill table below splits each fill's result into the spread earned (fill price against the mid at the fill) and the 60 s markout.
+**Open question.**
+
+1. **Small latency (1-20 ms).** On v6 it costs $15-45 an hour (3.4-9.4 standard errors). On v8 it has no detectable effect: the means are $5-13 higher than at 0 ms, all within 2 standard errors.
+
+**Why they differ: the per-fill view.** The per-fill table below splits each fill's result into the spread earned (fill price against the mid at the fill) and the 60 s markout.
 
 - **The eager market maker's fills that joined an existing queue** earn more spread than they lose to the markout on v6 (0.64 - 0.51 = +0.13 ticks per fill), but less on v8 (0.57 - 0.67 = -0.10). So on v8, eager quoting at the touch is adversely selected, and its inventory loss is larger: -$295 against -$177 an hour.
 - **Patient quoting** keeps older quotes, which fill less often but earn more spread per fill (on v8, 0.75 ticks at tol 1 and 0.89 at tol 2, against 0.57). On v8 that raises the gross trading profit by $51-71 an hour, more than the $35-53 of rebate lost with the fills. On v6 the gross profit falls or barely changes, and the lost rebate decides.
 - **Latency** on v8 cuts the inventory loss (-$295 → -$232 an hour at 20 ms) about as much as it cuts the spread earned ($245 → $200), so net profit is flat. On v6 it cuts the spread earned ($202 → $156) without a matching cut in the inventory loss (-$177 → -$166), so it is a plain cost.
 
-In short, the less eagerly the market maker joins the queue at the touch, the more it gains on v8 and the more it loses on v6. These experiments do not show which part of v8's order flow makes joining the queue more adversely selected. v8's main change is that an order replace is modelled as one order moving, and a same-price move loses queue priority. Separating those parts would need runs that switch each on and off, which needs simulator (C++) changes.
+In short, the less eagerly the market maker joins the queue at the touch, the more it gains on v8 and the more it loses on v6. Which part of v8's order flow makes joining the queue more adversely selected is answered in [Eager vs patient: what drives the difference](#eager-vs-patient-what-drives-the-difference): mainly the pulls after price moves, which make the price keep going after a level is swept. The latency disagreement was not part of that ablation.
 
 **Per-fill economics, policy and latency: spread earned (fill price vs mid at fill) and 60 s markout, ticks per fill, passive fills split by orders ahead when placed; gross profit split into spread earned and inventory profit ($ per hour)**
 
@@ -140,7 +143,7 @@ On v8, offset 1 has the better Mean/SD (1.89 against 0.86) and the better worst-
 
 `policy=patient tol=t` keeps a quote that is up to t ticks worse than its target instead of replacing it.
 
-**Best setting:** eager on v6, where patient tol 1-3 make $47-50 less (10-12 standard errors). On v8, patient tol 2 is best ($57.20; Δ +$18.10 ± 7.29), with tol 1 within noise of it (+$15.89 ± 6.66). **v6 and v8 disagree** (see Open questions).
+**Best setting:** eager on v6, where patient tol 1-3 make $47-50 less (10-12 standard errors). On v8, patient tol 2 is best ($57.20; Δ +$18.10 ± 7.29), with tol 1 within noise of it (+$15.89 ± 6.66). **v6 and v8 disagree** (see [Eager vs patient: what drives the difference](#eager-vs-patient-what-drives-the-difference)).
 
 The worst-5% hour shows the same split. On v8, patient's worst-5% hours are profitable ($10-17) while eager's are not (-$6.06); on v6, eager's ($56.91) beat patient's (-$19.51 to $2.48). On both markets the patient policy cuts fills by 40-70% and raises the 1 s markout (v6: 0.51 → 0.82-0.97 ticks).
 
@@ -213,7 +216,7 @@ Skew 0 is not free. Inventory sits at the 1,000-share limit (max |inventory| 998
 
 ### D. Latency
 
-**Best setting:** on v6, latency 0. Profit falls at every step, from $91.29 at 0 ms to -$6.69 at 200 ms, and 1 ms already costs $14.92 ± 4.38. On v8, the best mean is at 1 ms ($52.44), but 1-20 ms are all within noise of 0 ms. 50 ms (-$18.37 ± 7.49) and 200 ms (-$60.45 ± 6.96) are significantly worse. **The markets agree that 50 ms and above hurts, and disagree below that** (see Open questions).
+**Best setting:** on v6, latency 0. Profit falls at every step, from $91.29 at 0 ms to -$6.69 at 200 ms, and 1 ms already costs $14.92 ± 4.38. On v8, the best mean is at 1 ms ($52.44), but 1-20 ms are all within noise of 0 ms. 50 ms (-$18.37 ± 7.49) and 200 ms (-$60.45 ± 6.96) are significantly worse. **The markets agree that 50 ms and above hurts, and disagree below that** (see [Open question](#main-findings)).
 
 Latency makes the market maker cross the book: fees rise from $0 to $24-31 an hour at 200 ms. Markouts fall with latency (1 s: v6 0.51 → 0.29, v8 0.59 → 0.34 ticks at 200 ms) while profit falls too. A late quote that crosses pays the spread and the take fee, which a mid-to-mid markout does not measure. At 5 ms on v8, one hour (seed 59) lost $684.65 with inventory at the 1,000-share limit. That one hour raises the SD to $99, against $26-36 for the other latencies, and pulls the mean ($45.70) well below the median ($60.85). Rebates are more than the whole net profit from 20 ms up on v6, and at every latency on v8.
 
@@ -445,3 +448,86 @@ These runs use the same seeds with and without the baseline market maker. All tr
 | Background trades per second | 1.401 ± 0.026 | 1.384 ± 0.022 | -0.017 ± 0.026 | -1.2% | 1.651 ± 0.021 | 1.582 ± 0.021 | -0.068 ± 0.028 | -4.1% |
 | All trades per second | 1.401 ± 0.026 | 1.483 ± 0.024 | 0.082 ± 0.027 | +5.8% | 1.651 ± 0.021 | 1.718 ± 0.023 | 0.067 ± 0.030 | +4.0% |
 | Mid moves per hour | 281.2 ± 10.7 | 326.9 ± 11.6 | 45.7 ± 11.9 | +16.3% | 333.5 ± 8.5 | 319.8 ± 8.1 | -13.7 ± 10.9 | -4.1% |
+
+## Eager vs patient: what drives the difference
+
+**The question.** On v6 the eager market maker beats patient tol 1 and 2 by $48-50 an hour; on v8 patient tol 1 and 2 beat eager by $16-18 (see [B. Policy](#b-policy)). v8 differs from v6 in four parts: (1) a Nasdaq replace is modelled as one order moving, with a move and a final cancel as competing risks; (2) a move to the same price loses queue priority; (3) the first piece of a burst is sized by the queue at the opposite best; (4) the pulls after price moves are re-measured on the cleaned stream, as extra moves and extra final cancels. To find which part decides, each was switched off alone on v8.
+
+**Diagnostic switches (not simulator versions).** `sim.cpp` takes four more `key=value` arguments. They exist only to take v8 apart for this question. v6 and v8 stay frozen, and a market with a switch flipped is neither calibrated nor validated, so its profits measure the effect of one part, not a market. Each switch defaults to the current behaviour. Without the switches, or with their default values, every output for v4-v8 is byte-identical to the binary from before they were added. This was checked for v4-v8, seeds 1 and 2, 3,600 s, without the market maker, with the baseline eager market maker, and with patient tol 1 at 50 ms latency with fees, plus the switches given at their defaults on v6-v8: 211 output files including stderr. The only difference is the stderr notice below when `first_piece=v6` is given on v6, where it changes nothing.
+
+- `move_mode=modify|split` (default `modify`). `split` turns every move, whether scheduled or after a mid move, into a final cancel plus an independent new order at the same moment. The new order's side, size and price are drawn as for a genuine new order (the placement histograms by spread state, with the gap-refill rule during a wide spread), and it starts its own segments. The number and timing of events are unchanged; nothing links the cancel and the new order.
+- `same_price=lose|keep` (default `lose`). `keep` lets a move to the same price keep its place in the queue, as v8 did before the priority fix. The message file still writes the move as a delete and an add.
+- `first_piece=queue|v6` (default `queue`). `v6` sizes every first piece from v6's single first-piece histogram (`burst_size_first`, identical in the two files) instead of the histogram of the queue bucket it hits. Burst rates by queue are unchanged, since v6 has them too. `first_piece=queue` needs `burst_size_first_queue` lines; for the v6 cross-check, `mm_ablation.py` writes v6 plus v8's five `burst_size_first_queue` lines (identical to v7's) to `data\mm\ablation\MSFT_v6_first_piece_queue.params`.
+- `move_react=on|off` (default `on`). `off` drops the `react` lines: no extra moves or extra final cancels after mid moves.
+
+`move_mode=split`, `same_price=keep` and `move_react=off` need a parameter file with segment lines (v8) and stop with an error otherwise. With any switch away from its default, stderr prints `sim: DIAGNOSTIC SWITCHES, not a simulator version: ...`.
+
+**What was run.** `python mm_ablation.py` (standard library only) runs the baseline eager market maker and patient tol 1 and tol 2 (the settings of [Results](#results)) with seeds 1-60 on seven variants: v8, v8 with each switch flipped alone, v6, and v6 with `first_piece=queue`. It also runs each variant without the market maker for seeds 1-20 and measures its market statistics with `calibrate.py`'s code, and it reruns eager for seeds 1-20 with the message file kept, to rebuild the queues. That is 1,260 + 140 + 140 simulated hours, 306 s (5 min 6 s) on a 16-process pool. Outputs are in `data\mm\ablation\` (git-ignored): `report.txt` and `tables.md` (all the tables below, plus the per-fill tables for tol 1 and tol 2) and `results.csv`. The v8 and v6 rows reproduce the 60-seed results above exactly.
+
+**The answer in plain words.**
+
+1. **No single part decides, but the pulls after price moves matter most.** Patient tol 2's lead on v8 (+$18.10 ± 7.29) is lost when any one of the four parts is switched off. Two switches turn it into an eager lead ($38-54 an hour, against $48 on v6). With `move_react=off`, eager is ahead by $53.57 ± 2.46, a change of -$71.67 ± 7.38 (9.7 standard errors). With `move_mode=split`, eager is ahead by $37.77 ± 6.02, a change of -$55.87 ± 10.36 (5.4 standard errors). The other two only remove the lead: `first_piece=v6` gives -$6.46 ± 4.83 (change -$24.56 ± 9.33, 2.6 standard errors) and `same_price=keep` gives -$2.59 ± 6.06 (change -$20.69 ± 9.39, 2.2 standard errors). Tol 1 shows the same order, except that with `same_price=keep` it stays ahead (+$8.37 ± 6.83, within noise). The cross-check runs the other way. Adding the queue-sized first piece to v6 moves the result toward patient: eager's lead falls from $47.98 to $36.30 (change +$11.68 ± 6.49, 1.8 standard errors, not significant), and what eager earns on fills that join a queue nearly vanishes (+0.129 → +0.018 ticks per fill). But eager still wins clearly.
+2. **The mechanism: on v8 the price keeps going after a level is swept.** The queue rebuild looks at every eager fill that joined an existing queue. In about a third of them (30-39% in every variant), the aggressive order that filled the market maker also emptied the level, so the price moved through the quote. That share, and the share of the queue ahead that left by a cancel or move rather than an execution (45-51%), are much the same in every variant. So v8 does not sweep the eager quote more often, and it does not empty the queue in front of it faster. What differs is what follows a sweep. Within 60 s of a swept fill, the mid has moved 1.26 ticks against the market maker on v8, against 0.83 on v6. A swept fill therefore loses 0.58 ticks on v8 and breaks even on v6 (+0.02). On seeds 1-20, swept fills account for two-thirds of the per-fill gap between the markets (-0.21 of -0.32 ticks); fills that were not swept also do worse on v8 (+0.12 against +0.28).
+3. **Where the continuation comes from.** v8's re-measured pulls are large and fast. Right after the mid moves, the orders at the best on the side the price moved toward are pulled at 7.9 moves and 16.7 final cancels per second during the first 10 ms. That takes about 22% of them within 10 ms and 37% within 1 s. The new best on that side is thinner, so the next aggressive order is more likely to take it out and move the price again in the same direction. Switching the pulls off cuts the 60 s markout after a swept fill from 1.26 to 0.74 ticks (v6 0.83) and raises the share of price moves that reverse from 68.7% to 85.0%. It also makes eager's queue-joining fills profitable: +0.082 ± 0.009 ticks per fill (v6 +0.129). An eager quote is re-placed at the touch after every move, so it sits in exactly those thinning queues and is filled by the order that sweeps the level just before the next move. A patient quote one or two ticks back fills only after the price has gone further. On v8, tol 2's queue-joining fills earn 0.887 ticks of spread against eager's 0.570, for a similar 60 s markout (0.715 against 0.668).
+4. **The other three parts.**
+   - *First piece by queue.* Queue-sized first pieces make long queues less safe. An aggressive order grows with the queue it hits (mean 347 shares below 1,000 up to 1,844 above 8,000), so a long queue is no protection for the order at its back. The 1 s markout of fills with more than 10 orders ahead is 0.37 ticks on v8 against 0.18 on v6 ([Queue position](#queue-position)). Switching the rule off on v8 lowers the swept share from 35.7% to 29.6% and lifts eager's queue-joining fills to break-even (-0.098 → -0.004).
+   - *Same-price priority.* Its loss has the smallest effect (eager's queue-joining fills -0.098 → -0.071), and its channel was not isolated.
+   - *Moves vs split.* `move_mode=split` changes the market most: depth at the best rises by about 40%, the price moves 196 times an hour against 303, and the spread is at 1 tick 99.6% of the time. It also costs patient the most ($57.20 → $33.85, fills 199 → 147 an hour). Its effect cannot be separated from the quieter market it makes. It also turns the extra moves after mid moves into independent orders, so it overlaps with `move_react`.
+
+**How sure we can be.**
+
+- **The two large changes are solid.** `move_react=off` (9.7 standard errors) and `move_mode=split` (5.4) would survive any reasonable correction for the four comparisons made.
+- **The two small ones are borderline.** `first_piece=v6` (2.6 standard errors) and `same_price=keep` (2.2) are each near the cut-off. Both point the same way, and so does the v6 cross-check (1.8), so the first-piece rule and the priority loss probably each contribute a little.
+- **More than one part matters.** v8's patient lead needs all four parts, and the lead itself is only 2.5 standard errors.
+- **The switched markets show which part matters, not what a market maker would earn.** They are not sensible markets in every respect (last table). Without the pulls, 85% of price moves reverse (real 46%) and the 1 s move against resting orders falls to 0.35 ticks (real 0.89). With `first_piece=v6`, the price moves 152 times an hour (real 480).
+
+**What it means for the market-maker results.** Whether eager or patient quoting wins depends on how often the price keeps moving after a level is taken out. Both markets get this wrong in the same direction: real MSFT reverses 46% of its price moves, v6 73.5% and v8 68.7%. v8 differs from v6 toward the real market. That suggests, but does not show, that the real market would favour patient quoting at least as much as v8 does.
+
+**Net profit ($ per hour) and paired difference patient - eager (* = more than 2 standard errors); last two columns: change of that difference from the same market's default (paired by seed)**
+
+| Variant | Net eager | Net tol 1 | Net tol 2 | Tol 1 - eager | Tol 2 - eager | Change of tol 1 - eager | Change of tol 2 - eager |
+|---|---|---|---|---|---|---|---|
+| v8 (default) | 39.09 ± 5.90 | 54.99 ± 3.27 | 57.20 ± 3.39 | 15.89 ± 6.66 * | 18.10 ± 7.29 * | 0 | 0 |
+| v8, move_mode=split | 71.62 ± 4.40 | 35.29 ± 4.32 | 33.85 ± 3.90 | -36.33 ± 6.55 * | -37.77 ± 6.02 * | -52.22 ± 9.33 | -55.87 ± 10.36 |
+| v8, same_price=keep | 47.13 ± 4.34 | 55.50 ± 4.54 | 44.54 ± 3.32 | 8.37 ± 6.83 | -2.59 ± 6.06 | -7.52 ± 9.65 | -20.69 ± 9.39 |
+| v8, first_piece=v6 | 40.84 ± 3.59 | 43.05 ± 2.70 | 34.38 ± 3.85 | 2.21 ± 4.55 | -6.46 ± 4.83 | -13.68 ± 7.22 | -24.56 ± 9.33 |
+| v8, move_react=off | 87.17 ± 1.59 | 56.27 ± 1.71 | 33.61 ± 1.72 | -30.90 ± 2.40 * | -53.57 ± 2.46 * | -46.79 ± 7.05 | -71.67 ± 7.38 |
+| v6 (default) | 91.29 ± 3.07 | 40.93 ± 4.10 | 43.31 ± 4.51 | -50.36 ± 4.44 * | -47.98 ± 4.78 * | - | - |
+| v6, first_piece=queue | 102.04 ± 4.07 | 68.73 ± 4.30 | 65.74 ± 3.85 | -33.30 ± 5.35 * | -36.30 ± 5.76 * | 17.05 ± 7.72 | 11.68 ± 6.49 |
+
+**Per-fill economics, eager: fills per hour, spread earned and inventory profit ($ per hour), quantity-weighted markouts (ticks); fills that joined an existing queue (1+ ahead): share of fills, spread earned and 60 s markout (ticks per fill)**
+
+| Variant | Fills/h | Spread earned $ | Inventory profit $ | Markout 1 s | Markout 60 s | Join share | Join: spread | Join: markout 60 s | Join: spread - markout | 0 ahead: spread - markout |
+|---|---|---|---|---|---|---|---|---|---|---|
+| v8 (default) | 486.5 ± 9.8 | 245.14 ± 5.62 | -295.26 ± 11.03 | 0.594 ± 0.010 | 0.649 ± 0.014 | 74.6% | 0.570 ± 0.003 | 0.668 ± 0.019 | -0.098 ± 0.018 | -0.079 ± 0.051 |
+| v8, move_mode=split | 400.9 ± 10.0 | 211.15 ± 6.65 | -213.49 ± 9.33 | 0.514 ± 0.013 | 0.570 ± 0.016 | 76.1% | 0.590 ± 0.006 | 0.615 ± 0.026 | -0.025 ± 0.023 | +0.097 ± 0.071 |
+| v8, same_price=keep | 486.6 ± 9.1 | 248.03 ± 5.50 | -290.60 ± 9.34 | 0.607 ± 0.012 | 0.636 ± 0.012 | 74.6% | 0.571 ± 0.003 | 0.642 ± 0.020 | -0.071 ± 0.019 | -0.134 ± 0.045 |
+| v8, first_piece=v6 | 305.3 ± 8.8 | 158.06 ± 5.27 | -173.26 ± 8.79 | 0.577 ± 0.018 | 0.579 ± 0.018 | 77.0% | 0.585 ± 0.005 | 0.589 ± 0.036 | -0.004 ± 0.034 | -0.069 ± 0.086 |
+| v8, move_react=off | 364.5 ± 6.7 | 166.28 ± 3.25 | -146.06 ± 4.33 | 0.392 ± 0.009 | 0.432 ± 0.007 | 74.3% | 0.531 ± 0.002 | 0.449 ± 0.010 | +0.082 ± 0.009 | +0.017 ± 0.022 |
+| v6 (default) | 356.2 ± 9.3 | 202.39 ± 7.60 | -177.08 ± 8.54 | 0.506 ± 0.013 | 0.535 ± 0.015 | 77.2% | 0.640 ± 0.007 | 0.511 ± 0.033 | +0.129 ± 0.029 | -0.102 ± 0.066 |
+| v6, first_piece=queue | 538.3 ± 10.2 | 286.15 ± 6.38 | -283.36 ± 8.75 | 0.513 ± 0.009 | 0.564 ± 0.011 | 74.6% | 0.618 ± 0.004 | 0.601 ± 0.017 | +0.018 ± 0.016 | +0.045 ± 0.039 |
+
+**Queue rebuild, eager, seeds 1-20: passive fills that joined an existing queue. FIFO exact = nothing rebuilt as still ahead at the fill; pulled = share of the orders ahead at placement that left by a cancel or move (not an execution) before the fill; swept = the level was empty after the fill's timestamp (ticks per fill; not rebuilt for same_price=keep, whose message file writes a same-price move as a delete and an add although the order keeps its place)**
+
+| Variant | Join fills | FIFO exact | Ahead pulled | Swept | Swept: markout 60 s | Swept: spread - markout | Not swept: markout 60 s | Not swept: spread - markout |
+|---|---|---|---|---|---|---|---|---|
+| v8 (default) | 7,382 | 100.0% | 45.8% ± 0.7% | 35.7% ± 0.7% | 1.257 ± 0.067 | -0.581 ± 0.062 | 0.398 ± 0.040 | +0.118 ± 0.039 |
+| v8, move_mode=split | 6,274 | 100.0% | 48.7% ± 0.6% | 33.3% ± 1.0% | 1.178 ± 0.119 | -0.433 ± 0.094 | 0.304 ± 0.043 | +0.214 ± 0.042 |
+| v8, same_price=keep | 7,176 | - | - | 35.9% ± 1.0% | 1.095 ± 0.073 | -0.399 ± 0.075 | 0.383 ± 0.040 | +0.133 ± 0.039 |
+| v8, first_piece=v6 | 4,690 | 100.0% | 50.8% ± 0.8% | 29.6% ± 1.3% | 1.131 ± 0.097 | -0.369 ± 0.087 | 0.352 ± 0.049 | +0.161 ± 0.049 |
+| v8, move_react=off | 5,197 | 100.0% | 45.9% ± 0.7% | 30.9% ± 0.8% | 0.735 ± 0.040 | -0.156 ± 0.039 | 0.304 ± 0.024 | +0.205 ± 0.024 |
+| v6 (default) | 5,174 | 100.0% | 50.9% ± 0.6% | 33.7% ± 1.3% | 0.827 ± 0.071 | +0.020 ± 0.074 | 0.243 ± 0.034 | +0.277 ± 0.034 |
+| v6, first_piece=queue | 7,881 | 100.0% | 45.3% ± 0.5% | 39.1% ± 1.0% | 0.938 ± 0.043 | -0.159 ± 0.048 | 0.354 ± 0.029 | +0.173 ± 0.029 |
+
+**Market statistics without the market maker (20 seeds, calibrate.py's measures; depth = median orders and shares at the best bid; 1 s move = mid move against the resting order 1 s after an execution, ticks)**
+
+| Variant | Spread 1 tick | Price moves/h | Reversals | Best bid orders (median) | Best bid qty (median) | Trades/s | 1 s move vs resting |
+|---|---|---|---|---|---|---|---|
+| Real (MSFT 2012-06-21) | 98.02% | 480 | 46.28% | 17.000 | 7,300 | 1.822 | 0.888 |
+| v8 (default) | 98.56% ± 0.07% | 303 ± 13 | 68.72% ± 0.69% | 14.350 ± 0.372 | 7,716 ± 191 | 1.524 ± 0.032 | 0.566 ± 0.026 |
+| v8, move_mode=split | 99.58% ± 0.03% | 196 ± 13 | 70.75% ± 0.87% | 20.350 ± 0.599 | 10,830 ± 291 | 1.241 ± 0.032 | 0.561 ± 0.046 |
+| v8, same_price=keep | 98.69% ± 0.07% | 275 ± 13 | 68.09% ± 0.53% | 15.300 ± 0.448 | 8,090 ± 269 | 1.456 ± 0.043 | 0.523 ± 0.027 |
+| v8, first_piece=v6 | 99.20% ± 0.07% | 152 ± 12 | 67.93% ± 0.85% | 19.100 ± 0.470 | 10,021 ± 264 | 1.117 ± 0.038 | 0.521 ± 0.047 |
+| v8, move_react=off | 99.11% ± 0.03% | 208 ± 8 | 84.95% ± 0.82% | 19.800 ± 0.247 | 10,380 ± 124 | 1.243 ± 0.020 | 0.350 ± 0.028 |
+| v6 (default) | 98.47% ± 0.14% | 245 ± 21 | 73.51% ± 0.57% | 20.200 ± 0.516 | 9,876 ± 302 | 1.283 ± 0.052 | 0.651 ± 0.057 |
+| v6, first_piece=queue | 97.78% ± 0.10% | 411 ± 17 | 73.77% ± 0.40% | 15.600 ± 0.380 | 7,732 ± 201 | 1.578 ± 0.037 | 0.606 ± 0.040 |

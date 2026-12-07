@@ -451,3 +451,25 @@
 
 - Verdicts changed from 20 seeds: v8 offsets 1-3 now significantly worse; v8 patient tol 2 now significantly better than eager; v6 skew 0.25 now significantly better than 0.5; v8 5 ms no longer significantly better (one v8 5 ms hour, seed 59, lost 684.65); v8 50 ms now significantly worse; at offset 3 the gain from f = 0.8 is now significant on both markets; the market maker now significantly adds trades on both markets (+5.8% / +4.0%). Full list in docs/market-maker.md, "Results".
 - Results, tables and conclusions: docs/market-maker.md, "Results".
+
+## Eager vs patient ablation (Dec 7)
+- Change: four diagnostic switches in sim.cpp, each defaulting to the current behaviour: move_mode=modify|split, same_price=lose|keep, first_piece=queue|v6, move_react=on|off. Diagnostics for the market-maker analysis, not simulator versions.
+- Byte-identity check against a binary built from the previous commit's sim.cpp: v4-v8, seeds 1 and 2, 3,600 s, without the market maker, with the baseline eager market maker (rebate 0.0020, take fee 0.0030) and with patient tol 1, skew 0.2, limit 300, latency 50 ms (rebate 0.0029, take fee 0.0030), plus the switches given at their defaults on v6-v8: 211 output files (_orders, _trades, _message, _mm_orders, _mm_fills, _mm_pnl, stderr). All identical, except the stderr notice when first_piece=v6 is given on v6, where it changes nothing.
+- Script: python mm_ablation.py (standard library only). 7 variants (v8; v8 with each switch flipped alone; v6; v6 with first_piece=queue, i.e. v6 plus v8's five burst_size_first_queue lines) x eager, patient tol 1, patient tol 2 x seeds 1-60 = 1,260 runs; the 7 variants without the market maker, seeds 1-20 (140 runs, measured with calibrate.py); eager again, seeds 1-20, with the message file kept for a FIFO queue rebuild (140 runs).
+- Time: 305.8 s for the runs on a 16-process pool (5 min 6 s end to end). Three full runs gave identical numbers; the last differs from the second only in how standard errors are formatted in the market-statistics table.
+- Disk: 682 MB in data\mm\ablation\.
+- The v8 and v6 rows reproduce the 60-seed experiments exactly (eager $39.09 / $91.29; per-fill, queue-joining fills -0.098 / +0.129 ticks). same_price=keep reproduces the "before the priority fix" market statistics in docs/simulator.md exactly (98.69%, 275 moves per hour, 68.09%, 15.3 orders at the best bid).
+- Patient - eager, net profit, $ per hour, paired by seed (60 seeds), and the 60 s markout after a swept queue-joining eager fill (seeds 1-20):
+
+| Variant | Tol 1 - eager | Tol 2 - eager | Change of tol 2 - eager | Eager queue-joining fills: spread - markout | Swept share | Markout 60 s after a swept fill | Price moves/h (no MM) | Reversals (no MM) |
+|---|---|---|---|---|---|---|---|---|
+| v8 | +15.89 ± 6.66 | +18.10 ± 7.29 | 0 | -0.098 ± 0.018 | 35.7% | 1.257 | 303 | 68.72% |
+| v8, move_mode=split | -36.33 ± 6.55 | -37.77 ± 6.02 | -55.87 ± 10.36 | -0.025 ± 0.023 | 33.3% | 1.178 | 196 | 70.75% |
+| v8, same_price=keep | +8.37 ± 6.83 | -2.59 ± 6.06 | -20.69 ± 9.39 | -0.071 ± 0.019 | 35.9% | 1.095 | 275 | 68.09% |
+| v8, first_piece=v6 | +2.21 ± 4.55 | -6.46 ± 4.83 | -24.56 ± 9.33 | -0.004 ± 0.034 | 29.6% | 1.131 | 152 | 67.93% |
+| v8, move_react=off | -30.90 ± 2.40 | -53.57 ± 2.46 | -71.67 ± 7.38 | +0.082 ± 0.009 | 30.9% | 0.735 | 208 | 84.95% |
+| v6 | -50.36 ± 4.44 | -47.98 ± 4.78 | - | +0.129 ± 0.029 | 33.7% | 0.827 | 245 | 73.51% |
+| v6, first_piece=queue | -33.30 ± 5.35 | -36.30 ± 5.76 | +11.68 ± 6.49 | +0.018 ± 0.016 | 39.1% | 0.938 | 411 | 73.77% |
+
+- Queue rebuild: for every eager queue-joining fill the rebuilt FIFO queue had nothing left ahead (100.0% on every variant except same_price=keep, which is not rebuilt).
+- Conclusion: no single part; the pulls after price moves matter most (price continuation after a swept level), then modelling a replace as a move; the queue-sized first piece and the same-price priority loss each contribute a little. Details: docs/market-maker.md, "Eager vs patient: what drives the difference".

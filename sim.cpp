@@ -112,6 +112,13 @@ struct Informed{
     double sigma=0;
     bool sigma_set=false;
 };
+struct Diagnostic{
+    bool split=false;
+    bool keep_priority=false;
+    bool first_v6=false;
+    bool first_queue=false;
+    bool react_off=false;
+};
 struct MMQuote{
     int id=0;
     long long price=0;
@@ -196,7 +203,7 @@ bool parse_double(const string &s,double &v){
     }
     return !s.empty() and used==s.size() and isfinite(v);
 }
-MMConfig read_mm(int argc,char**argv,Informed &inf){
+MMConfig read_mm(int argc,char**argv,Informed &inf,Diagnostic &dg){
     MMConfig c;
     set<string>seen;
     for(int i=5;i<argc;i++){
@@ -262,8 +269,25 @@ MMConfig read_mm(int argc,char**argv,Informed &inf){
             inf.sigma=x;
             inf.sigma_set=true;
         }
+        else if(key=="move_mode"){
+            ok=value=="modify" or value=="split";
+            dg.split=value=="split";
+        }
+        else if(key=="same_price"){
+            ok=value=="lose" or value=="keep";
+            dg.keep_priority=value=="keep";
+        }
+        else if(key=="first_piece"){
+            ok=value=="queue" or value=="v6";
+            dg.first_v6=value=="v6";
+            dg.first_queue=value=="queue";
+        }
+        else if(key=="move_react"){
+            ok=value=="on" or value=="off";
+            dg.react_off=value=="off";
+        }
         else{
-            fail("unknown argument '"+key+"' (known: mm offset size skew limit policy tol latency rebate take_fee informed sigma)");
+            fail("unknown argument '"+key+"' (known: mm offset size skew limit policy tol latency rebate take_fee informed sigma move_mode same_price first_piece move_react)");
         }
         if(!ok){
             fail("bad value '"+value+"' for argument '"+key+"'");
@@ -741,7 +765,7 @@ Params read_params(const string &path){
 }
 int main(int argc,char**argv){
     if(argc<5){
-        cerr<<"usage: sim <params file> <seed> <seconds> <out prefix> [mm=1 offset=0 size=100 skew=0 limit=1000 policy=eager|patient tol=0 latency=0 rebate=0 take_fee=0] [informed=0 sigma=<ticks per sqrt s>]\n";
+        cerr<<"usage: sim <params file> <seed> <seconds> <out prefix> [mm=1 offset=0 size=100 skew=0 limit=1000 policy=eager|patient tol=0 latency=0 rebate=0 take_fee=0] [informed=0 sigma=<ticks per sqrt s>] [diagnostics: move_mode=modify|split same_price=lose|keep first_piece=queue|v6 move_react=on|off]\n";
         return 1;
     }
     Params p=read_params(argv[1]);
@@ -770,7 +794,21 @@ int main(int argc,char**argv){
         fail("seconds must be a positive number, got '"+seconds_str+"'");
     }
     Informed inf;
-    MMConfig mm=read_mm(argc,argv,inf);
+    Diagnostic dg;
+    MMConfig mm=read_mm(argc,argv,inf,dg);
+    if((dg.split or dg.keep_priority or dg.react_off) and p.seg_cells.empty()){
+        fail("move_mode=split, same_price=keep and move_react=off need a parameter file with segment lines (v8), not "+string(argv[1]));
+    }
+    bool queue_sizes=false;
+    for(auto &b:p.burst_by_queue){
+        queue_sizes=queue_sizes or !b.hist.value.empty();
+    }
+    if(dg.first_queue and !queue_sizes){
+        fail("first_piece=queue needs burst_size_first_queue lines in "+string(argv[1]));
+    }
+    if(dg.react_off){
+        p.react.clear();
+    }
     background_rng.seed(seed);
     seed_seq informed_seed{(unsigned)(seed&0xffffffffULL),(unsigned)(seed>>32),0x696e66u};
     informed_rng.seed(informed_seed);
@@ -880,6 +918,8 @@ int main(int argc,char**argv){
     long long seg_moves=0;
     long long seg_cancels=0;
     long long react_moves=0;
+    priority_queue<double,vector<double>,greater<double>>splits;
+    long long split_moves=0;
     long long moves_to_best=0;
     long long same_price_moves=0;
     long long last_mid=-1;
@@ -1372,9 +1412,11 @@ int main(int argc,char**argv){
         int qty=remaining[id];
         size_t before=ob.trades().size();
         if(price==old_price){
-            orders<<"MODIFY "<<id<<' '<<qty+1<<' '<<formatPrice(price)<<'\n';
-            if(ob.modify(id,qty+1,price)!=ModifyResult::ok){
-                fail("move of order #"+to_string(id)+" was rejected or traded");
+            if(!dg.keep_priority){
+                orders<<"MODIFY "<<id<<' '<<qty+1<<' '<<formatPrice(price)<<'\n';
+                if(ob.modify(id,qty+1,price)!=ModifyResult::ok){
+                    fail("move of order #"+to_string(id)+" was rejected or traded");
+                }
             }
             same_price_moves++;
         }
@@ -1427,7 +1469,11 @@ int main(int argc,char**argv){
         if(!segs.empty()){
             next_seg=get<0>(segs.top());
         }
-        double t=min(min(min(next_new,next_aggressive),min(next_cancel,next_extra)),min(min(next_piece,next_replace),next_seg));
+        double next_split=INFINITY;
+        if(!splits.empty()){
+            next_split=splits.top();
+        }
+        double t=min(min(min(next_new,next_aggressive),min(next_cancel,next_extra)),min(min(next_piece,next_replace),min(next_seg,next_split)));
         if(!pending.empty() and pending.front().at<=t and pending.front().at<end_time){
             MMTrigger e=pending.front();
             pending.pop_front();
@@ -1462,10 +1508,16 @@ int main(int argc,char**argv){
                 }
                 if(kind>0){
                     react_moves++;
-                    do_move(t,id,p.react_place[kind==2?1:0]);
-                    continue;
+                    if(!dg.split){
+                        do_move(t,id,p.react_place[kind==2?1:0]);
+                        continue;
+                    }
+                    splits.push(t);
+                    split_moves++;
                 }
-                extra_cancels++;
+                else{
+                    extra_cancels++;
+                }
             }
             else{
                 id=get<1>(segs.top());
@@ -1473,13 +1525,19 @@ int main(int argc,char**argv){
                 segs.pop();
                 if(kind==1){
                     seg_moves++;
-                    bool buy=order_buy[id];
-                    long long own=buy?ob.best_bid():ob.best_ask();
-                    long long d=buy?own-order_price[id]:order_price[id]-own;
-                    do_move(t,id,move_hist(p,current_spread(),d));
-                    continue;
+                    if(!dg.split){
+                        bool buy=order_buy[id];
+                        long long own=buy?ob.best_bid():ob.best_ask();
+                        long long d=buy?own-order_price[id]:order_price[id]-own;
+                        do_move(t,id,move_hist(p,current_spread(),d));
+                        continue;
+                    }
+                    splits.push(t);
+                    split_moves++;
                 }
-                seg_cancels++;
+                else{
+                    seg_cancels++;
+                }
             }
             cancel_commands++;
             orders<<"CANCEL "<<id<<'\n';
@@ -1502,8 +1560,12 @@ int main(int argc,char**argv){
             }
             continue;
         }
-        bool replace=t!=next_new and t!=next_aggressive and t!=next_piece;
-        bool market=t!=next_new and !replace;
+        bool split_new=t==next_split;
+        if(split_new){
+            splits.pop();
+        }
+        bool replace=t!=next_new and !split_new and t!=next_aggressive and t!=next_piece;
+        bool market=t!=next_new and !split_new and !replace;
         bool piece=market and t!=next_aggressive;
         int replace_size=0;
         if(next_id>capacity){
@@ -1569,7 +1631,7 @@ int main(int argc,char**argv){
             const Hist *size_hist=&p.burst_size_later;
             if(!piece){
                 const RateBucket *qb=lookup(p.burst_by_queue,opposite_queue(buy));
-                size_hist=(qb!=nullptr and !qb->hist.value.empty())?&qb->hist:&p.burst_size_first;
+                size_hist=(qb!=nullptr and !qb->hist.value.empty() and !dg.first_v6)?&qb->hist:&p.burst_size_first;
             }
             o.quantity=(int)llround(draw(*size_hist));
         }
@@ -1686,7 +1748,10 @@ int main(int argc,char**argv){
         cerr<<"sim: "<<replace_scheduled<<" re-placements scheduled after cancels near the best, "<<replace_placed<<" placed, "<<replaces.size()<<" still due at the end\n";
     }
     if(v8){
-        cerr<<"sim: "<<seg_moves<<" scheduled moves, "<<seg_cancels<<" scheduled final cancels, "<<react_moves<<" extra moves after mid moves, "<<moves_to_best<<" moves would have crossed and went to their own best, "<<same_price_moves<<" moves kept their price and went to the back of the queue\n";
+        cerr<<"sim: "<<seg_moves<<" scheduled moves, "<<seg_cancels<<" scheduled final cancels, "<<react_moves<<" extra moves after mid moves, "<<moves_to_best<<" moves would have crossed and went to their own best, "<<same_price_moves<<" moves kept their price and "<<(dg.keep_priority?"their place in the queue":"went to the back of the queue")<<"\n";
+    }
+    if(dg.split or dg.keep_priority or dg.first_v6 or dg.react_off){
+        cerr<<"sim: DIAGNOSTIC SWITCHES, not a simulator version: move_mode "<<(dg.split?"split":"modify")<<", same_price "<<(dg.keep_priority?"keep":"lose")<<", first_piece "<<(dg.first_v6?"v6":"queue")<<", move_react "<<(dg.react_off?"off":"on")<<"; "<<split_moves<<" moves split into a final cancel and an independent new order\n";
     }
     cerr<<"sim: "<<moves<<" mid-price moves, "<<examined<<" resting orders examined ("<<setprecision(1)<<(moves?(double)examined/moves:0.0)<<" per move), "<<extra_scheduled<<" extra cancels scheduled, "<<extra_cancels<<" carried out\n";
     if(informing){
