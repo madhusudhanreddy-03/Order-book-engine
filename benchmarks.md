@@ -473,3 +473,27 @@
 
 - Queue rebuild: for every eager queue-joining fill the rebuilt FIFO queue had nothing left ahead (100.0% on every variant except same_price=keep, which is not rebuilt).
 - Conclusion: no single part; the pulls after price moves matter most (price continuation after a swept level), then modelling a replace as a move; the queue-sized first piece and the same-price priority loss each contribute a little. Details: docs/market-maker.md, "Eager vs patient: what drives the difference".
+
+## Competing market makers (Dec 7)
+- Change: sim.cpp takes a second market maker, mm2=1 with the same settings prefixed mm2_ (mm2_offset, mm2_size, mm2_skew, mm2_limit, mm2_policy, mm2_tol, mm2_latency, mm2_rebate, mm2_take_fee). Each has its own quotes, inventory, cash, fees, files (_mm2_orders.csv, _mm2_fills.csv, _mm2_pnl.csv) and mm2: lines on stderr. Each leaves out only its own orders from its reference price. Both react to every background event, to their own taker fills and to trades between them; same-latency reactions to one event are ordered at random from a separate random stream.
+- Byte-identity check against a binary built from the previous commit's sim.cpp: v4-v8, seeds 1 and 2, 3,600 s, without the market maker, eager without and with fees, patient tol 1 at 50 ms with high-tier fees, eager offset 1 at 5 ms, eager with informed f = 0.4, and mm2=0 with other mm2_ settings: 80 run pairs, 500 output files including stderr, all identical.
+- sim_check.py: 16 runs (4 new with two market makers), all pass; trades between the two market makers in the eager-vs-patient runs: 21 (v6) and 20 (v8).
+- Script: python mm_compete.py (standard library only). 18 settings x v6 and v8 x seeds 1-60, 3,600 s each: 2,160 runs, 998.0 s on a 16-process pool (16 min 38 s), including calibrate.py's market measures for 720 runs (about 8.5 s each) and a book rebuild for every run with a market maker. --reuse rebuilds the tables in 6.9 s.
+- Disk: 945 MB in data\mm\compete\ after deleting each run's _message.csv, _orders.txt and _trades.txt.
+- The one-market-maker runs reproduce the 60-seed experiments exactly (baseline $91.29 ± 3.07 on v6, $39.09 ± 5.90 on v8; latency 1 ms -14.92 ± 4.38 / +13.35 ± 7.36).
+- Runaway hours: 14 of 1,440 two-market-maker runs have a mid range above 150 ticks (largest 1,177, v6 seed 46); none of the 480 one-market-maker runs (largest 123). Results are given over all seeds and without those seeds.
+- Main results, $ per hour, mean ± s.e., without runaway seeds (paired):
+
+| Comparison | v6 | v8 |
+|---|---|---|
+| Each of two identical - alone | -88.62 ± 7.15 | -44.16 ± 7.68 |
+| Total of two identical - one alone | -85.73 ± 12.92 | -49.23 ± 13.95 |
+| Faster - slower, 0 vs 1 ms | +15.55 ± 2.96 | +24.51 ± 2.07 |
+| Faster - slower, 0 vs 5 ms | +21.37 ± 2.47 | +45.69 ± 3.63 |
+| Faster - slower, 1 vs 5 ms | +14.94 ± 2.85 | +36.03 ± 4.14 |
+| Equal latency, first - second | -0.69 ± 2.10 | +0.91 ± 1.61 |
+| Eager - patient tol 2, head to head | +8.52 ± 3.94 | -4.28 ± 4.63 |
+| Offset 0 - offset 1, head to head | +23.36 ± 3.51 | +18.46 ± 4.47 |
+| Each of two identical - alone, f = 0.4 | -92.92 ± 13.20 | -40.49 ± 12.98 |
+
+- Results, tables and conclusions: docs/market-maker.md, "Competing market makers".

@@ -1,6 +1,6 @@
 # Market maker
 
-The market maker is an optional agent inside `sim.cpp`, turned on with `mm=1` and `key=value` settings: `offset`, `size`, `skew`, `limit`, `policy` (`eager` or `patient`), `tol` and `latency`. It writes `<prefix>_mm_orders.csv`, `<prefix>_mm_fills.csv` (with the mid 1, 10 and 60 s after each fill, and whether the fill was as taker) and `<prefix>_mm_pnl.csv` (one row per simulated second), and prints a summary on stderr. `sim_check.py` checks that its fills are exactly the engine's trades with its orders, and that its accounting is exact (see [Market simulator](simulator.md#market-simulator)). Four diagnostic switches that turn single parts of v8 off (diagnostics, not simulator versions) are described in [Eager vs patient: what drives the difference](#eager-vs-patient-what-drives-the-difference).
+The market maker is an optional agent inside `sim.cpp`, turned on with `mm=1` and `key=value` settings: `offset`, `size`, `skew`, `limit`, `policy` (`eager` or `patient`), `tol` and `latency`. It writes `<prefix>_mm_orders.csv`, `<prefix>_mm_fills.csv` (with the mid 1, 10 and 60 s after each fill, and whether the fill was as taker) and `<prefix>_mm_pnl.csv` (one row per simulated second), and prints a summary on stderr. `sim_check.py` checks that its fills are exactly the engine's trades with its orders, and that its accounting is exact (see [Market simulator](simulator.md#market-simulator)). A second, competing market maker is turned on with `mm2=1` and the same settings prefixed `mm2_` (see [Competing market makers](#competing-market-makers)). Four diagnostic switches that turn single parts of v8 off (diagnostics, not simulator versions) are described in [Eager vs patient: what drives the difference](#eager-vs-patient-what-drives-the-difference).
 
 ## Fees and rebates
 
@@ -531,3 +531,151 @@ These runs use the same seeds with and without the baseline market maker. All tr
 | v8, move_react=off | 99.11% ± 0.03% | 208 ± 8 | 84.95% ± 0.82% | 19.800 ± 0.247 | 10,380 ± 124 | 1.243 ± 0.020 | 0.350 ± 0.028 |
 | v6 (default) | 98.47% ± 0.14% | 245 ± 21 | 73.51% ± 0.57% | 20.200 ± 0.516 | 9,876 ± 302 | 1.283 ± 0.052 | 0.651 ± 0.057 |
 | v6, first_piece=queue | 97.78% ± 0.10% | 411 ± 17 | 73.77% ± 0.40% | 15.600 ± 0.380 | 7,732 ± 201 | 1.578 ± 0.037 | 0.606 ± 0.040 |
+
+## Competing market makers
+
+**Options.** `mm2=1` adds a second market maker with its own full set of settings: the same keys as the first, prefixed `mm2_` (`mm2_offset`, `mm2_size`, `mm2_skew`, `mm2_limit`, `mm2_policy`, `mm2_tol`, `mm2_latency`, `mm2_rebate`, `mm2_take_fee`), with the same defaults. It needs `mm=1`. Each market maker has its own quotes, inventory, cash, fees and files: the first writes `<prefix>_mm_orders.csv`, `_mm_fills.csv` and `_mm_pnl.csv` and the `mm:` lines on stderr, the second `<prefix>_mm2_orders.csv`, `_mm2_fills.csv` and `_mm2_pnl.csv` and the same lines starting with `mm2:`. With two, stderr also gets one `sim:` line (trades between them, and how often one event triggered both with the same latency and which went first) and one line per market maker (its fills with the other, and how many as taker). Example: `mm=1 offset=0 policy=eager mm2=1 mm2_offset=1 mm2_policy=patient mm2_tol=2 mm2_latency=5`.
+
+**One market maker is unchanged.** With one market maker, or none, every output is byte-identical to the binary from before this change. This was checked for v4-v8, seeds 1 and 2, 3,600 s: without the market maker, the baseline eager one without and with fees, patient tol 1 at 50 ms with the high-tier fees, eager offset 1 at 5 ms, eager with informed flow f = 0.4, and `mm2=0` with other `mm2_` settings given: 80 run pairs, 500 output files including stderr, all identical. The single-market-maker rows below also reproduce the 60-seed [Results](#results) exactly.
+
+**How the two interact.**
+
+- **Reference price.** Each market maker leaves out only its own orders when it computes its reference bid, ask and mid. The other's orders are part of the book, like any background order. This holds for its quotes, the mid recorded at its fills, its markouts and its profit.
+- **What they react to.** Each reacts, as one market maker does, to every background event (a new order, a cancel or a move) and to its own fills as taker. A trade between the two triggers both. They do not react to each other's quote changes as such: one sees the other's new quotes the next time it reacts. The first version also triggered each on every quote change of the other. With reactions delayed by latency, or computed from the book as it was at the event, the two then chased each other's old quotes without end: on v6 seed 1 at latency 0 the two placed 285,602 orders at one timestamp before the run hit the order capacity.
+- **Latency.** A market maker with latency L > 0 acts L after the event, on the book as it was at the event, as before. With latency 0 it acts at once, on the book as it is when it acts. So when both have latency 0, the second to act sees the first one's new quotes.
+- **Who goes first.** When one event triggers both with the same latency, their order is drawn at random for that event, from a separate random stream seeded from the seed. The background's random draws are therefore unchanged, and neither market maker is favoured: in the experiments below, `mm2` went first after 49.9-50.0% of millions of such events. With different latencies the one with the shorter latency acts first. Reactions due at the same moment from different events go in the order of the events.
+- **Trades between them.** A quote can cross the other market maker's resting quote, usually because it was computed from a delayed book. The trade is in the trades file once and in both fills files: as taker (paying the take fee) for the incoming order, and passive (earning the rebate) for the resting one.
+
+**Checks.** `sim_check.py` adds four runs with two market makers (seed 1, 600 s): two identical eager ones on v6 at latency 0; two identical eager ones on v8 at 1 ms with fees; and on v6 and v8 an eager one at 5 ms with the base rebate against a patient tol 1 one at 50 ms with the high-tier rebate. For each market maker it runs the same accounting checks as for one, on its own files and its own stderr lines. It also checks that their order ids are disjoint, that every trade between them is in both fills files, that every fill's taker flag marks the incoming (later) order, and that the counts on stderr match. The eager-patient runs have 21 (v6) and 20 (v8) trades between the two. All trades are identical in `ob` and `brute`.
+
+### What was run
+
+`python mm_compete.py` (standard library only; `--seeds 60` is the default) runs 18 settings on v6 (`data\calib\MSFT.params`, the main market) and v8 (`data\calib\MSFT_v8.params`, the robustness market), seeds 1-60, one simulated hour each: 2,160 runs, 998.0 s (16 min 38 s) on a 16-process pool. Every market maker starts from the baseline of [Results](#results): `offset=0 size=100 skew=0.5 limit=1000 policy=eager latency=0 rebate=0.0020 take_fee=0.0030`. The settings are: no market maker, one, two identical ones; speed races with latencies (0, 0), (0, 1 ms), (0, 5 ms) and (1 ms, 5 ms); eager against patient tol 2; offset 0 against offset 1; the same with informed flow f = 0.4 (`sigma=0.4004`) for no, one and two market makers and the four races; and, as references, one market maker alone at 1 ms, at 5 ms, patient tol 2 and offset 1. For no, one and two market makers it measures the market with `calibrate.py`'s code from the message file (market makers' orders included). For every run with a market maker it rebuilds the book from the message file and marks each passive fill whose price had no background order when the aggressive order arrived (an "MM-only level"). Outputs are in `data\mm\compete\` (git-ignored): `report.txt` and `tables.md` (all tables, including the ones left out here), `results.csv` and `runs.csv`. `--reuse` rebuilds the tables from the saved runs in a few seconds. The one-market-maker runs reproduce the 60-seed [Results](#results) exactly (for example $91.29 ± 3.07 and $39.09 ± 5.90 at the baseline, and the same market-impact numbers).
+
+**How to read.** As in [Results](#results): dollars per simulated hour, mean ± standard error over seeds, with median and 5th percentile (P5) where shown; Δ is a paired difference (same seed and market), and * marks more than 2 standard errors. "mm" and "mm2" are the two slots; in a head-to-head the first-named setting is `mm`. "Δ vs alone" compares a market maker with the same settings running alone on the same seed.
+
+**Runaway hours.** In 14 of the 1,440 runs with two market makers, the price ran away: its range within the hour exceeded 150 ticks, up to 1,177 ticks (v6 seed 46, two identical market makers: $30.92 to $42.59 in about two minutes). The largest range in any of the 480 runs with one market maker is 123 ticks, and all but one are at most 80. A runaway hour loses hundreds to thousands of dollars for each market maker and decides the mean of the setting: on v6, two identical market makers make -$144 ± $147 each on average, but +$12.28 at the median. Each experiment is therefore reported twice: on all 60 seeds, and leaving out every seed on which any run in that comparison ran away (all such seeds are listed below). Where the two disagree the text says so. The mechanism is explained under the surprises.
+
+### Results in plain words
+
+**1. One market maker vs two identical ones.** Competition does not split the profit, it destroys most of it.
+
+- **Per market maker.** Without runaways each of the two makes $2.89 ± 6.10 an hour on v6 and -$5.07 ± 7.47 on v8, against $91.51 and $39.09 alone: $89 (12 standard errors) and $44 (6 standard errors) less. With the runaway seed v6 is -$144 ± $147, within noise of anything, but the median (+$12.28) tells the same story.
+- **Both together.** The two together make less than one alone: $5.78 ± 12.20 against $91.51 on v6 (Δ -$85.73 ± 12.92) and -$10.14 ± 14.94 against $39.09 on v8 (Δ -$49.23 ± 13.95), both significant. v6 and v8 agree.
+- **Where it goes.** Fills and rebates are not the problem: each gets 307 (v6) and 455 (v8) fills an hour against 356 and 487 alone, so together they trade more, and their rebates add up to more than one alone earns. The loss is in the trading: gross profit per market maker falls from $25.42 to -$53.75 on v6 (without seed 46) and from -$50.12 to -$88.92 on v8, and the 1 s markout rises from 0.51 to 0.79-0.81 ticks (v6) and from 0.59 to 0.75 (v8). Neither slot is favoured: first minus second is -$0.52 ± 2.03 (v6) and $0.79 ± 1.59 (v8), and in 5.8 million (v6) and 4.5 million (v8) same-latency events `mm2` went first 49.99% of the time.
+- **Why: the two prop each other up.** Each counts the other's quote as book. When the background leaves a price, two market makers at that price each see the other there and stay; one alone would have moved to the next background level. Such a level is thin (two 100-share quotes), and in both markets an aggressive parent order hits a best quote of under 1,000 shares at 0.54 per second per side, against 0.06 at 8,000 or more. So these levels are swept, and the price goes through to the background behind them. On v8, 6.7% of passive fills are at such MM-only levels (3.4% alone), with a 1 s markout of 1.58 ticks against 0.71 for the other fills, and a loss of 0.82 ticks per share after 60 s (spread earned minus markout), against 0.18 for the others.
+- **Market statistics.** With two market makers the spread is at 1 tick 99.76% (v6) and 99.75% (v8) of the time, against 98.50% and 98.56% without and 98.90% and 99.37% with one, and the best bid holds about 2 more orders. The price moves less often (v6 242 → 287 → 143 moves an hour for 0, 1, 2 market makers; v8 296 → 283 → 225), but it reverses less (v6 73.6% → 70.5% → 55.3%; v8 68.5% → 59.4% → 50.8%; real MSFT 46.3%), and the 10 s mid change grows (v6 0.80 → 0.84 → 1.05 ticks without seed 46; v8 0.86 → 1.05 → 1.19). Background trades fall by 0.13-0.14 a second (8-9%) on both markets. All of these differences between 0 and 2 market makers are significant on both markets, except all trades on v6, and the 10 s mid change on v6 only without seed 46. So two market makers make the quote tighter and the price stickier, and when it moves, it keeps going.
+
+**2. Speed race.** The faster market maker wins every race, on both markets, by more than 2 standard errors, except 0 vs 1 ms on v6 over all seeds (+$10.66 ± 8.36, because of the runaway on seed 26; +$15.55 ± 2.96 without it). With equal latency (0, 0) neither wins.
+
+- **Size.** Faster minus slower, per hour: 0 vs 1 ms +$15.55 ± 2.96 (v6) and +$24.51 ± 2.07 (v8); 0 vs 5 ms +$21.37 ± 2.47 and +$45.69 ± 3.63; 1 vs 5 ms +$14.94 ± 2.85 and +$36.03 ± 4.14 (without runaway seeds; over all seeds the 5 ms races give the same numbers within $0.5). v6 and v8 agree on the direction; the gap on v8 is about twice v6's.
+- **How the faster one wins.** Mostly by being first in the queue: it gets 22-28 more fills an hour on v6 and 40-58 on v8, so more rebate ($4.5-6 an hour on v6, $8.5-14 on v8) and more spread. The slower one's quotes, computed from an older book, cross the book: it takes liquidity 4-10 times an hour on v6 and 9-22 on v8, mostly from the faster market maker (4-7 and 8-18 trades between them an hour), and pays the take fee. The markouts of the two are nearly equal (within 0.05 ticks), so the slower one is not picked off much more; it is simply behind in the queue.
+- **Speed matters more with a competitor, especially on v8.** Alone, 1 ms and 5 ms cost $14.92 ± 4.38 and $20.41 ± 4.72 an hour on v6, and on v8 they cost nothing detectable (+$13.35 ± 7.36 and +$6.60 ± 14.44, the open question in [Results](#results)). Against a competitor at 0 ms, being 1 ms behind costs $15.55 on v6 and $24.51 on v8, and 5 ms behind costs $21 and $46. So on v6 the race adds little to what latency costs alone, and on v8 it turns "latency does not matter" into a clear cost.
+- **But winning the race is small next to sharing the market.** Even the faster market maker earns $63-89 an hour less than alone on v6 and $28-44 less on v8.
+
+**3. Eager vs patient tol 2, head to head.** The head-to-head nearly erases each market's preference. Alone, eager beats patient by $47.98 on v6 and patient beats eager by $18.10 on v8. Head to head, eager leads by $8.52 ± 3.94 on v6 (2.2 standard errors, without the two runaway seeds; $0.64 ± 19.03 over all seeds) and the two are level on v8 (-$4.28 ± 4.63; all seeds -$1.30 ± 5.44). So v6 still leans to eager and v8 shows no difference; the markets no longer disagree significantly. Both lose against being alone: eager $82 (v6) and $28 (v8), patient $41 and $42. The patient market maker keeps its fills (149 and 211 an hour against 143 and 199 alone) but its fills get much worse: 1 s markout 1.42 and 1.07 ticks against 0.94 and 0.72 alone, and 13.7% (v6) and 7.8% (v8) of its passive fills are at MM-only levels (7.9% and 4.0% alone). Its older quote now counts as book for the eager one, which joins it there, and the pair holds the level after the background has left.
+
+**4. Offset 0 vs offset 1, head to head.** Offset 0 wins: +$23.36 ± 3.51 (v6) and +$18.46 ± 4.47 (v8) an hour without runaway seeds, both significant; over all seeds both are within noise (+$29.37 ± 20.80 and -$8.25 ± 27.06), because this setting had the most runaways (4 of 120 runs). v6 and v8 agree. Alone, offset 0 beats offset 1 by $63.09 (v6) and $14.51 (v8). Head to head the offset-1 market maker loses money (-$11.53 ± 4.47 and -$6.69 ± 2.77, against +$27.87 and +$24.58 alone), and offset 0 makes only $11.83 and $11.76. The offset-1 quote sits one tick behind the best including the offset-0 quote; it is filled mostly after the level in front of it has been swept, so its 1 s markout is 2.49 (v6) and 1.79 (v8) ticks over all seeds, against 1.09 and 1.05 alone.
+
+**5. Informed flow f = 0.4.** The results of 1 and 2 hold with informed flow, and the costs roughly add up.
+
+- **One vs two.** Each of two identical market makers makes -$41.38 ± 12.46 (v6) and -$47.22 ± 10.54 (v8) without runaway seeds, against $51.54 and -$6.73 alone: $93 and $40 less, as without informed flow. Together they lose $83 and $94 an hour. Informed flow costs the single market maker about $40-46 an hour and each of the two about $42-44. Over all seeds the numbers are $14-18 worse per market maker (two runaway seeds), with the same conclusions.
+- **Speed race.** Faster minus slower: 0 vs 1 ms +$13.36 ± 2.29 (v6) and +$17.67 ± 3.45 (v8); 0 vs 5 ms +$16.66 ± 4.98 and +$38.22 ± 3.55; 1 vs 5 ms +$20.17 ± 3.30 and +$34.88 ± 2.91 (all seeds; without runaway seeds within $4). Equal latency: -$2.30 ± 4.80 and $2.17 ± 4.93. So informed flow does not change the value of speed, and every market maker in every race loses money on average.
+- **Market statistics** move as without informed flow: two market makers keep the spread at 1 tick 99.8% of the time and cut reversals from 71.2% to 47.6% (v6) and from 65.6% to 45.6% (v8).
+
+### What it says about competition and speed
+
+- **Competition.** In this simulator the market supports one baseline market maker profitably, not two: the second one does not take half the profit, it takes away almost all of it, on both markets, with and without informed flow. The cause is not the split of fills but the two market makers referencing each other's quotes, which keeps them at levels the background has left and makes those levels targets for aggressive orders.
+- **Speed.** Among equals, the faster one wins, by $15-21 an hour on v6 and $25-46 on v8, mainly through queue priority. The advantage is large compared with the gap between them and small compared with what both lose by competing.
+
+### Surprises
+
+1. **The two together make less than one alone** ($5.78 against $91.51 on v6, -$10.14 against $39.09 on v8, without runaway seeds).
+2. **The price can run away.** In 14 of 1,440 two-market-maker hours (about 1%) the price moved more than 150 ticks, never with one market maker. Inspection of two of them (v6 seed 46, two identical; v8 seed 1, offset 0 vs offset 1) shows the same mechanism: both market makers are short at once (the same buying sweeps hit both), so the skew moves each bid |shift| ticks above the best bid excluding its own order, which is the other's bid. Each background event lets each outbid the other again, a few ticks at a time, and each ask is likewise set |shift| ticks above the other's ask. Once no background order is left near the price on the ask side, nothing anchors them: on v6 seed 46 the bids went from $30.93 to $31.38 in 0.6 s, and the price settled near $42.6. The background, which places its orders relative to the best quotes, follows. This needs the rule asked for here (each market maker counts the other's orders as normal book), inventory skew, and a background without a fundamental value. A real market maker would see the price leave every other reference. These hours are a failure mode of the model, not an estimate of real risk.
+3. **The two market makers make the price more persistent:** reversals fall from 73.6% to 55.3% (v6) and from 68.5% to 50.8% (v8), toward the real 46.3%. This comes from the market makers' behaviour, not from a better background, so it is not evidence that either market is more realistic.
+4. **On v8, latency did not matter alone but matters in a race** (being 1 ms behind a competitor costs $24.51 ± 2.07).
+5. **Head to head, eager and patient end up close on both markets,** although alone they differ by $48 (v6) and $18 (v8) in opposite directions.
+
+**Limits.** The two market makers react to each other only through the book at their next reaction (see How the two interact); runaway hours are left in the main tables and taken out only in the robustness tables; the MM-only level split depends on the timestamp grouping of executions (an aggressive order's executions share one timestamp). Each market maker sees the other only as book, with no notion of who the other is.
+
+**One market maker vs two identical ones: profit per market maker ($ per hour); v6 without seed 46 = leaving out the runaway seed**
+
+| | v6, all 60 seeds | v6 without seed 46 | v8, all 60 seeds (no runaway) |
+|---|---|---|---|
+| Alone (median, P5) | 91.29 ± 3.07 (89.55, 56.91) | 91.51 ± 3.11 (90.14, 56.54) | 39.09 ± 5.90 (50.63, -6.06) |
+| Each of two, mean of the two (median, P5) | -144.25 ± 147.27 (12.28, -105.16) | 2.89 ± 6.10 (12.66, -84.44) | -5.07 ± 7.47 (5.79, -87.10) |
+| Each of two - alone | -235.54 ± 147.09 | -88.62 ± 7.15 * | -44.16 ± 7.68 * |
+| Total of both | -288.51 ± 294.53 | 5.78 ± 12.20 | -10.14 ± 14.94 |
+| Total of both - alone | -379.79 ± 294.34 | -85.73 ± 12.92 * | -49.23 ± 13.95 * |
+| First - second | -14.02 ± 13.65 | -0.52 ± 2.03 | 0.79 ± 1.59 |
+| Gross trading profit, each of two (alone) | -200.85 ± 147.25 (25.30) | -53.75 ± 6.88 (25.42) | -88.92 ± 8.47 (-50.12) |
+| Rebates, each of two (alone) | 56.60 ± 1.31 (65.98) | - | 83.85 ± 1.90 (89.22) |
+| Fills per hour, each of two (alone) | 306.5 ± 7.0 (356.2) | - | 455.2 ± 10.2 (486.5) |
+
+**Speed race and head-to-heads: paired difference, first-named minus second ($ per hour), all seeds and without runaway seeds; activity over all seeds**
+
+| Pair | v6 all | v6 without runaways | v8 all | v8 without runaways | Extra fills/h of first, v6 / v8 | Taker fills/h of second, v6 / v8 | Trades between them/h, v6 / v8 |
+|---|---|---|---|---|---|---|---|
+| 0 ms vs 0 ms | -14.02 ± 13.65 | -0.69 ± 2.10 | 0.79 ± 1.59 | 0.91 ± 1.61 | 4.0 ± 1.9 / -1.3 ± 2.3 | 0 / 0 | 0 / 0 |
+| 0 ms vs 1 ms | 10.66 ± 8.36 | 15.55 ± 2.96 * | 28.38 ± 4.37 * | 24.51 ± 2.07 * | 28.1 / 47.7 | 3.9 / 8.8 | 3.6 / 8.4 |
+| 0 ms vs 5 ms | 20.90 ± 2.44 * | 21.37 ± 2.47 * | 45.60 ± 3.57 * | 45.69 ± 3.63 * | 24.3 / 57.8 | 9.6 / 21.6 | 7.4 / 17.8 |
+| 1 ms vs 5 ms | 14.94 ± 2.75 * | 14.94 ± 2.85 * | 35.98 ± 4.07 * | 36.03 ± 4.14 * | 22.2 / 40.1 | 6.4 / 12.6 | 6.5 / 12.5 |
+| 0 vs 1 ms, f = 0.4 | 13.36 ± 2.29 * | 13.28 ± 2.37 * | 17.67 ± 3.45 * | 19.93 ± 2.64 * | | | |
+| 0 vs 5 ms, f = 0.4 | 16.66 ± 4.98 * | 20.50 ± 2.79 * | 38.22 ± 3.55 * | 38.56 ± 3.59 * | | | |
+| 1 vs 5 ms, f = 0.4 | 20.17 ± 3.30 * | 20.11 ± 3.41 * | 34.88 ± 2.91 * | 35.12 ± 2.95 * | | | |
+| Eager vs patient tol 2 | 0.64 ± 19.03 | 8.52 ± 3.94 * | -1.30 ± 5.44 | -4.28 ± 4.63 | 173.7 / 270.5 | 0 / 0 | 0 / 0 |
+| Offset 0 vs offset 1 | 29.37 ± 20.80 | 23.36 ± 3.51 * | -8.25 ± 27.06 | 18.46 ± 4.47 * | 230.7 / 388.1 | 0 / 0 | 0 / 0 |
+
+**Each market maker against being alone with the same settings ($ per hour, paired; without runaway seeds)**
+
+| Setting | First (mm) v6 | Second (mm2) v6 | First (mm) v8 | Second (mm2) v8 |
+|---|---|---|---|---|
+| Two identical | -89.44 ± 7.73 * | -88.75 ± 7.16 * | -43.76 ± 7.92 * | -44.67 ± 7.79 * |
+| 0 ms vs 1 ms | -87.13 ± 8.88 * | -86.30 ± 10.70 * | -35.99 ± 12.23 * | -73.14 ± 11.90 * |
+| 0 ms vs 5 ms | -67.71 ± 6.26 * | -69.04 ± 5.85 * | -30.88 ± 12.02 * | -83.28 ± 15.73 * |
+| 1 ms vs 5 ms | -62.59 ± 9.39 * | -73.87 ± 8.99 * | -27.90 ± 8.87 * | -58.02 ± 16.29 * |
+| Eager vs patient tol 2 | -81.63 ± 8.49 * | -41.37 ± 8.96 * | -28.25 ± 9.00 * | -41.51 ± 6.68 * |
+| Offset 0 vs offset 1 | -79.00 ± 9.13 * | -39.40 ± 5.41 * | -27.12 ± 8.24 * | -31.27 ± 2.99 * |
+| Two identical, f = 0.4 | -92.41 ± 12.81 * | -93.43 ± 13.80 * | -41.26 ± 13.47 * | -39.72 ± 12.69 * |
+
+**1. Market statistics with 0, 1 and 2 market makers (calibrate.py's measures from the message file, market makers' orders included; background trades from the trades file)**
+
+| Statistic | 0 MM v6 | 1 MM v6 | 2 MM v6 | Δ 1-0 v6 | Δ 2-0 v6 | Δ 2-1 v6 | 0 MM v8 | 1 MM v8 | 2 MM v8 | Δ 1-0 v8 | Δ 2-0 v8 | Δ 2-1 v8 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Spread at 1 tick (time share, %) | 98.50 ± 0.07 | 98.90 ± 0.05 | 99.76 ± 0.01 | 0.40 ± 0.07 * | 1.27 ± 0.06 * | 0.86 ± 0.06 * | 98.56 ± 0.04 | 99.37 ± 0.02 | 99.75 ± 0.01 | 0.81 ± 0.05 * | 1.19 ± 0.04 * | 0.38 ± 0.02 * |
+| Mean spread (ticks) | 1.0271 ± 0.0018 | 1.0231 ± 0.0020 | 1.0057 ± 0.0008 | -0.0040 ± 0.0025 | -0.0213 ± 0.0019 * | -0.0174 ± 0.0023 * | 1.0205 ± 0.0009 | 1.0096 ± 0.0005 | 1.0041 ± 0.0003 | -0.0109 ± 0.0010 * | -0.0164 ± 0.0008 * | -0.0055 ± 0.0005 * |
+| Orders at the best bid (median) | 20.25 ± 0.29 | 20.85 ± 0.27 | 22.40 ± 0.24 | 0.60 ± 0.35 | 2.15 ± 0.31 * | 1.55 ± 0.35 * | 14.43 ± 0.22 | 15.27 ± 0.21 | 16.48 ± 0.26 | 0.83 ± 0.32 * | 2.05 ± 0.36 * | 1.22 ± 0.32 * |
+| Shares at the best bid (median) | 9,948 ± 159 | 9,941 ± 132 | 10,363 ± 131 | -7 ± 193 | 415 ± 172 * | 422 ± 188 * | 7,759 ± 122 | 7,815 ± 125 | 8,164 ± 154 | 55 ± 180 | 405 ± 195 * | 350 ± 181 |
+| Price moves per hour | 241.6 ± 9.8 | 286.6 ± 11.6 | 142.5 ± 5.2 | 45.0 ± 12.1 * | -99.1 ± 10.2 * | -144.1 ± 13.3 * | 295.7 ± 8.0 | 282.9 ± 7.8 | 225.2 ± 6.8 | -12.8 ± 11.1 | -70.6 ± 10.4 * | -57.7 ± 9.5 * |
+| Price moves that reverse (%) | 73.56 ± 0.39 | 70.53 ± 0.38 | 55.27 ± 0.80 | -3.03 ± 0.51 * | -18.29 ± 0.89 * | -15.27 ± 0.82 * | 68.48 ± 0.35 | 59.43 ± 0.34 | 50.76 ± 0.54 | -9.05 ± 0.48 * | -17.72 ± 0.61 * | -8.67 ± 0.65 * |
+| Mid change std over 10 s (ticks) | 0.804 ± 0.029 | 0.835 ± 0.034 | 1.953 ± 0.908 | 0.030 ± 0.039 | 1.149 ± 0.911 | 1.119 ± 0.909 | 0.864 ± 0.020 | 1.048 ± 0.036 | 1.186 ± 0.063 | 0.184 ± 0.037 * | 0.322 ± 0.062 * | 0.138 ± 0.060 * |
+| Trades per second (all) | 1.266 ± 0.024 | 1.347 ± 0.024 | 1.303 ± 0.020 | 0.082 ± 0.027 * | 0.038 ± 0.026 | -0.044 ± 0.031 | 1.509 ± 0.021 | 1.576 ± 0.022 | 1.624 ± 0.027 | 0.067 ± 0.030 * | 0.114 ± 0.033 * | 0.047 ± 0.032 |
+| Trades per second (background only) | 1.401 ± 0.026 | 1.384 ± 0.022 | 1.269 ± 0.018 | -0.017 ± 0.026 | -0.132 ± 0.024 * | -0.115 ± 0.027 * | 1.651 ± 0.021 | 1.582 ± 0.021 | 1.512 ± 0.021 | -0.068 ± 0.028 * | -0.139 ± 0.029 * | -0.070 ± 0.027 * |
+
+**Runs whose mid moved over a range of more than 150 ticks within the hour (largest with one market maker in any setting: 123 ticks)**
+
+| Setting | Market | Seed | Mid range (ticks) | Net mm $ | Net mm2 $ | Max \|inv\| mm | Max \|inv\| mm2 |
+|---|---|---|---|---|---|---|---|
+| two identical | v6 | 46 | 1,177 | -9,231.05 | -8,420.48 | 1000 | 909 |
+| latency 0 vs 1 ms | v6 | 8 | 151 | -822.90 | -393.71 | 618 | 373 |
+| latency 0 vs 1 ms | v6 | 26 | 215 | -1,255.10 | -1,422.50 | 1000 | 1000 |
+| latency 0 vs 1 ms | v8 | 26 | 151 | -556.21 | -812.91 | 739 | 799 |
+| eager vs patient tol 2 | v6 | 5 | 438 | -1,566.80 | -589.91 | 478 | 444 |
+| eager vs patient tol 2 | v6 | 56 | 708 | -3,621.51 | -4,142.96 | 807 | 800 |
+| eager vs patient tol 2 | v8 | 26 | 168 | -319.46 | -493.99 | 348 | 486 |
+| offset 0 vs offset 1 | v6 | 2 | 874 | -3,760.29 | -4,225.05 | 480 | 549 |
+| offset 0 vs offset 1 | v6 | 16 | 609 | -2,496.59 | -3,284.70 | 562 | 691 |
+| offset 0 vs offset 1 | v6 | 44 | 493 | -2,282.76 | -1,460.89 | 500 | 320 |
+| offset 0 vs offset 1 | v8 | 1 | 956 | -5,444.77 | -3,860.90 | 723 | 525 |
+| two identical, f = 0.4 | v6 | 24 | 215 | -1,187.61 | -989.42 | 380 | 300 |
+| two identical, f = 0.4 | v8 | 57 | 183 | -761.79 | -983.03 | 464 | 623 |
+| latency 0 vs 5 ms, f = 0.4 | v6 | 28 | 226 | -1,295.11 | -1,065.48 | 1000 | 1000 |
+
+**Passive fills at a price with no background order when the aggressive order arrived (only market makers there), 60 seeds pooled (v6 two identical includes the runaway seed 46); quantity-weighted markouts and spread earned (fill price vs mid at the fill), ticks per share**
+
+| Setting | MM-only fills v6 | Share of passive fills v6 | Markout 1 s, MM-only v6 | Markout 1 s, others v6 | Spread - markout 60 s, MM-only v6 | Spread - markout 60 s, others v6 | MM-only fills v8 | Share of passive fills v8 | Markout 1 s, MM-only v8 | Markout 1 s, others v8 | Spread - markout 60 s, MM-only v8 | Spread - markout 60 s, others v8 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| one market maker | 1,797 | 8.4% | 0.639 | 0.511 | 0.526 - 0.596 = -0.070 | 0.621 - 0.544 = +0.078 | 981 | 3.4% | 0.666 | 0.600 | 0.359 - 0.421 = -0.063 | 0.556 - 0.666 = -0.110 |
+| two identical | 3,811 | 10.4% | 2.679 | 0.744 | 0.680 - 4.075 = -3.394 | 0.567 - 1.034 = -0.467 | 3,670 | 6.7% | 1.583 | 0.711 | 0.650 - 1.471 = -0.821 | 0.547 - 0.728 = -0.182 |
+| one, f = 0.4 | 1,700 | 8.9% | 0.589 | 0.537 | 0.464 - 0.117 = +0.347 | 0.643 - 0.621 = +0.023 | 1,016 | 3.7% | 0.752 | 0.648 | 0.346 - 0.292 = +0.054 | 0.567 - 0.716 = -0.149 |
+| two identical, f = 0.4 | 3,112 | 9.5% | 2.689 | 0.846 | 0.884 - 2.027 = -1.143 | 0.593 - 0.885 = -0.292 | 3,258 | 6.6% | 1.899 | 0.750 | 0.613 - 1.502 = -0.889 | 0.554 - 0.839 = -0.285 |
