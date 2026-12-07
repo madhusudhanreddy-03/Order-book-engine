@@ -17,6 +17,7 @@ import validate
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "data" / "mm" / "compete"
+MODES = ("improve", "retreat")
 SECONDS = mx.SECONDS
 AGENT_KEYS = tuple(k for k in mx.ORDER if k != "informed")
 BASE = {k: mx.BASE[k] for k in AGENT_KEYS}
@@ -42,7 +43,12 @@ SETTINGS = [
     ("lat_0_1_f", "latency 0 vs 1 ms, f = 0.4", {}, {"latency": "1"}, F),
     ("lat_0_5_f", "latency 0 vs 5 ms, f = 0.4", {}, {"latency": "5"}, F),
     ("lat_1_5_f", "latency 1 vs 5 ms, f = 0.4", {"latency": "1"}, {"latency": "5"}, F),
+    ("skew0", "skew 0 alone", {"skew": "0"}, None, "0"),
+    ("skew0.25", "skew 0.25 alone", {"skew": "0.25"}, None, "0"),
+    ("skew1", "skew 1 alone", {"skew": "1"}, None, "0"),
+    ("skew2", "skew 2 alone", {"skew": "2"}, None, "0"),
 ]
+SKEWS = (("0", "skew0"), ("0.25", "skew0.25"), ("0.5", "one"), ("1", "skew1"), ("2", "skew2"))
 BY_KEY = {s[0]: s for s in SETTINGS}
 MEASURED = {"none", "one", "two", "none_f", "one_f", "two_f"}
 RUNAWAY = 150
@@ -96,15 +102,16 @@ def agent_params(ov):
     return None if ov is None else {**BASE, **ov}
 
 
-def sim_args(setting):
+def sim_args(setting, mode):
     _, _, a1, a2, f = setting
+    extra = [] if mode == "improve" else [("skew_mode", mode)]
     args = []
     if a1 is not None:
         p = agent_params(a1)
-        args += ["mm=1"] + [f"{k}={p[k]}" for k in AGENT_KEYS]
+        args += ["mm=1"] + [f"{k}={p[k]}" for k in AGENT_KEYS] + [f"{k}={v}" for k, v in extra]
     if a2 is not None:
         p = agent_params(a2)
-        args += ["mm2=1"] + [f"mm2_{k}={p[k]}" for k in AGENT_KEYS]
+        args += ["mm2=1"] + [f"mm2_{k}={p[k]}" for k in AGENT_KEYS] + [f"mm2_{k}={v}" for k, v in extra]
     if a1 is not None or float(f) > 0:
         args.append(f"informed={f}")
     if float(f) > 0:
@@ -217,9 +224,9 @@ def parse_agent(err, tag):
 
 
 def run_job(job):
-    market, params_path, key, seed, reuse = job
+    market, params_path, key, seed, reuse, mode = job
     setting = BY_KEY[key]
-    folder = OUT / market / key
+    folder = OUT / mode / market / key
     folder.mkdir(parents=True, exist_ok=True)
     prefix = folder / f"s{seed:02d}"
     cache = Path(f"{prefix}.json")
@@ -229,7 +236,7 @@ def run_job(job):
             r["range"] = mid_range(prefix) if tags_of(setting) else None
             cache.write_text(json.dumps(r), encoding="utf-8")
         return r
-    cmd = [str(mx.SIM), str(params_path), str(seed), str(SECONDS), str(prefix)] + sim_args(setting)
+    cmd = [str(mx.SIM), str(params_path), str(seed), str(SECONDS), str(prefix)] + sim_args(setting, mode)
     p = subprocess.run(cmd, capture_output=True, text=True)
     if p.returncode != 0:
         raise RuntimeError(f"sim failed: {' '.join(cmd)} (exit {p.returncode})\n{p.stderr}")
@@ -288,11 +295,24 @@ def fmt(m, se, d, star=False):
     return s + (" *" if star and se is not None and abs(m) > 2 * se else "")
 
 
+def load(mode, seeds):
+    runs = {}
+    for mk, _ in mx.MARKETS:
+        for key in BY_KEY:
+            for s in seeds:
+                f = OUT / mode / mk / key / f"s{s:02d}.json"
+                if not f.is_file():
+                    return None
+                runs[(mk, key, s)] = json.loads(f.read_text(encoding="utf-8"))
+    return runs
+
+
 def main():
     ap = argparse.ArgumentParser(description="Two competing market makers on the v6 and v8 MSFT simulators")
     ap.add_argument("--seeds", type=int, default=60)
     ap.add_argument("--jobs", type=int, default=os.cpu_count())
     ap.add_argument("--reuse", action="store_true")
+    ap.add_argument("--skew-mode", choices=MODES, default="retreat")
     a = ap.parse_args()
     sys.stdout.reconfigure(encoding="utf-8")
     if not mx.SIM.is_file():
@@ -300,9 +320,11 @@ def main():
     for _, path in mx.MARKETS:
         if not path.is_file():
             sys.exit(f"{path} not found")
+    mode = a.skew_mode
+    out = OUT / mode
     seeds = list(range(1, a.seeds + 1))
-    jobs = [(mk, str(path), key, s, a.reuse) for key in sorted(BY_KEY, key=lambda k: k not in MEASURED) for mk, path in mx.MARKETS for s in seeds]
-    print(f"{len(SETTINGS)} settings, {len(mx.MARKETS)} markets, {len(seeds)} seeds: {len(jobs)} simulated hours on {a.jobs} processes; "
+    jobs = [(mk, str(path), key, s, a.reuse, mode) for key in sorted(BY_KEY, key=lambda k: k not in MEASURED) for mk, path in mx.MARKETS for s in seeds]
+    print(f"skew_mode={mode}: {len(SETTINGS)} settings, {len(mx.MARKETS)} markets, {len(seeds)} seeds: {len(jobs)} simulated hours on {a.jobs} processes; "
           f"market statistics measured for {len(MEASURED)} settings", flush=True)
     t0 = time.perf_counter()
     with ProcessPoolExecutor(max_workers=a.jobs) as ex:
@@ -312,19 +334,14 @@ def main():
     runs = {(r["market"], r["setting"], r["seed"]): r for r in results}
     markets = [mk for mk, _ in mx.MARKETS]
 
-    use = {mk: seeds for mk in markets}
+    def av(mk, key, tag, metric, R=runs):
+        return [R[(mk, key, s)]["agents"][tag][metric] for s in seeds]
 
-    def av(mk, key, tag, metric):
-        return [runs[(mk, key, s)]["agents"][tag][metric] for s in use[mk]]
-
-    def total(mk, key, metric):
-        return [sum(runs[(mk, key, s)]["agents"][t][metric] for t in tags_of(BY_KEY[key])) for s in use[mk]]
+    def total(mk, key, metric, R=runs):
+        return [sum(R[(mk, key, s)]["agents"][t][metric] for t in tags_of(BY_KEY[key])) for s in seeds]
 
     def mv(mk, key, metric):
-        return [runs[(mk, key, s)][metric] for s in use[mk]]
-
-    def calm(keys):
-        return {mk: [s for s in seeds if all((runs[(mk, k, s)]["range"] or 0) <= RUNAWAY for k in keys)] for mk in markets}
+        return [runs[(mk, key, s)][metric] for s in seeds]
 
     def diff(x, y):
         return [None if u is None or v is None else u - v for u, v in zip(x, y)]
@@ -337,10 +354,11 @@ def main():
         return {"mean": m, "se": se, "n": n, "median": statistics.median(w), "p5": p5(w) if len(w) > 1 else w[0]}
 
     csv_rows = []
-    text = [f"Competing market makers: {len(seeds)} seeds x {SECONDS} s per setting and market; {len(jobs)} runs in {elapsed:.1f} s on {a.jobs} processes",
-            "Mean ± standard error across seeds; median and P5 (5th percentile) of hourly values. Δ = paired difference (same seed and market); "
-            "* = more than 2 standard errors.",
-            "Baseline for every market maker: " + " ".join(f"{k}={BASE[k]}" for k in AGENT_KEYS) + "; each setting changes what its name says.",
+    text = [f"Competing market makers, skew_mode={mode} for every market maker: {len(seeds)} seeds x {SECONDS} s per setting and market; "
+            f"{len(jobs)} runs in {elapsed:.1f} s on {a.jobs} processes",
+            "All seeds, no exclusions. Mean ± standard error across seeds; median and P5 (5th percentile) of hourly values. "
+            "Δ = paired difference (same seed and market); * = more than 2 standard errors.",
+            "Baseline for every market maker: " + " ".join(f"{k}={BASE[k]}" for k in AGENT_KEYS) + f" skew_mode={mode}; each setting changes what its name says.",
             f"Informed flow f = {F} uses sigma={mx.SIGMA} (stress test, not part of the validated simulator).", ""]
     md = []
 
@@ -365,10 +383,20 @@ def main():
         s = fmt(d["mean"], d["se"], dec, star)
         return s + (f" ({d['median']:,.{dec}f}, {d['p5']:,.{dec}f})" if tails else "")
 
+    alone = {}
+    for key, _, a1, a2, f in SETTINGS:
+        if a2 is None:
+            continue
+        for tag, ov in (("mm", a1), ("mm2", a2)):
+            for akey, _, b1, b2, g in SETTINGS:
+                if b2 is None and b1 is not None and g == f and agent_params(b1) == agent_params(ov) and (key, tag) not in alone:
+                    alone[(key, tag)] = akey
+
     def agent_rows(entries, section):
         prof, act = [], []
         for label, key, kind, arg in entries:
             p_row, a_row = [label], [label]
+            cells = {}
             for mk in markets:
                 if kind == "agent":
                     get = lambda metric: av(mk, key, arg, metric)
@@ -403,16 +431,6 @@ def main():
             act.append(a_row)
         return prof, act
 
-    cells = {}
-    alone = {}
-    for key, _, a1, a2, f in SETTINGS:
-        if a2 is None:
-            continue
-        for tag, ov in (("mm", a1), ("mm2", a2)):
-            for akey, _, b1, b2, g in SETTINGS:
-                if b2 is None and b1 is not None and g == f and agent_params(b1) == agent_params(ov):
-                    alone[(key, tag)] = akey
-
     def two(label):
         return [f"{label} v6", f"{label} v8"]
 
@@ -425,14 +443,6 @@ def main():
         table(f"{code}. {title}: profit per hour ($)", prof_header, prof)
         table(f"{code}. {title}: activity and markouts (ticks, + = against the market maker); MM-only level = passive fills at a price "
               f"with no background order when the aggressive order arrived", act_header, act)
-        keys = {e[1] for e in entries} | {alone[(e[1], e[3])] for e in entries if e[2] == "agent" and (e[1], e[3]) in alone} \
-            | {e[3] for e in entries if e[2] in ("total", "mean")}
-        use.update(calm(keys))
-        kept = {mk: len(use[mk]) for mk in markets}
-        prof, _ = agent_rows(entries, code + "_calm")
-        use.update({mk: seeds for mk in markets})
-        table(f"{code}. {title}, robustness: the same, leaving out every seed where any of these runs had a mid range above {RUNAWAY} ticks in the hour "
-              f"(seeds kept: v6 {kept['v6']}, v8 {kept['v8']})", ["Market maker"] + two("Net $ (median, P5)") + two("Δ net vs alone"), [r[:5] for r in prof])
 
     def h2h(key, l1, l2):
         return [(f"{l1} (mm)", key, "agent", "mm"), (f"{l2} (mm2)", key, "agent", "mm2"),
@@ -441,7 +451,7 @@ def main():
     for suffix, flabel in (("", ""), ("_f", f", informed f = {F}")):
         code = "1" if not suffix else "5a"
         experiment(code, f"One market maker vs two identical ones{flabel}",
-                   [(f"alone (mm)", "one" + suffix, "agent", "mm")] + h2h("two" + suffix, "first", "second")
+                   [("alone (mm)", "one" + suffix, "agent", "mm")] + h2h("two" + suffix, "first", "second")
                    + [("per market maker, mean of the two", "two" + suffix, "mean", "one" + suffix)])
         rows = []
         for metric in [k for k, _, _, _ in MARKET] + ["bg_tps"]:
@@ -458,24 +468,6 @@ def main():
         table(f"{code}. Market statistics with 0, 1 and 2 market makers{flabel} (calibrate.py's measures from the message file, market makers' "
               f"orders included; background trades from the trades file)",
               ["Statistic"] + [f"{c} {mk}" for mk in markets for c in ("0 MM", "1 MM", "2 MM", "Δ 1-0", "Δ 2-0", "Δ 2-1")], rows)
-        use.update(calm(["one" + suffix, "two" + suffix]))
-        kept = {mk: len(use[mk]) for mk in markets}
-        rows = []
-        for metric in [k for k, _, _, _ in MARKET] + ["bg_tps"]:
-            row = [MARKET_LABELS[metric]]
-            scale = 100.0 if metric in ("spread1", "reversals") else 1.0
-            dec = next((d for k, _, _, d in MARKET if k == metric), 3)
-            for mk in markets:
-                vals = {n: [x * scale for x in mv(mk, k + suffix, metric)] for n, k in (("0", "none"), ("1", "one"), ("2", "two"))}
-                for n in ("2",):
-                    row.append(cell(record(f"{code}_market_calm", n, "market", mk, metric, vals[n]), dec))
-                for x, y in (("2", "0"), ("2", "1")):
-                    row.append(cell(record(f"{code}_market_calm", f"{x}-{y}", "market", mk, metric, diff(vals[x], vals[y])), dec, star=True))
-            rows.append(row)
-        use.update({mk: seeds for mk in markets})
-        table(f"{code}. Market statistics{flabel}, robustness: leaving out seeds where the run with one or two market makers had a mid range above "
-              f"{RUNAWAY} ticks (seeds kept: v6 {kept['v6']}, v8 {kept['v8']})",
-              ["Statistic"] + [f"{c} {mk}" for mk in markets for c in ("2 MM", "Δ 2-0", "Δ 2-1")], rows)
         code = "2" if not suffix else "5b"
         entries = []
         for key, l1, l2 in (("two", "0 ms", "0 ms"), ("lat_0_1", "0 ms", "1 ms"), ("lat_0_5", "0 ms", "5 ms"), ("lat_1_5", "1 ms", "5 ms")):
@@ -487,6 +479,7 @@ def main():
                        + h2h("eager_patient", "eager", "patient tol 2"))
             experiment("4", "Offset 0 vs offset 1, head to head", [("offset 0 alone", "one", "agent", "mm"), ("offset 1 alone", "off1_alone", "agent", "mm")]
                        + h2h("off0_off1", "offset 0", "offset 1"))
+    experiment("6", "Inventory skew, one market maker", [(f"skew {sk}" + (" (baseline)" if key == "one" else ""), key, "agent", "mm") for sk, key in SKEWS])
 
     wild = []
     for key, label, _, _, _ in SETTINGS:
@@ -497,14 +490,11 @@ def main():
                     wild.append([label, mk, s, f"{r['range']:,}"] + [f"{r['agents'][t]['net']:,.2f}" if t in r["agents"] else "-" for t in TAGS]
                                 + [str(r["agents"][t]["maxinv"]) if t in r["agents"] else "-" for t in TAGS])
                     csv_rows.append(["runaway", key, "both", mk, "mid_range_ticks", r["range"], "", s, "", ""])
-    for key, label, _, _, _ in SETTINGS:
-        if key == "none" or key == "none_f":
-            continue
-        for mk in markets:
-            v = sorted(runs[(mk, key, s)]["range"] for s in seeds)
-            csv_rows.append(["mid_range", key, "mm", mk, "max_ticks", v[-1], "", len(v), statistics.median(v), ""])
-    table(f"Runs whose mid moved over a range of more than {RUNAWAY} ticks within the hour (largest with one market maker in any setting: "
-          f"{max(runs[(mk, k, s)]['range'] for mk in markets for k, _, a1, a2, _ in SETTINGS if a1 is not None and a2 is None for s in seeds)} ticks)",
+        if BY_KEY[key][2] is not None:
+            for mk in markets:
+                v = sorted(runs[(mk, key, s)]["range"] for s in seeds)
+                csv_rows.append(["mid_range", key, "mm", mk, "max_ticks", v[-1], "", len(v), statistics.median(v), ""])
+    table(f"Runs whose mid moved over a range of more than {RUNAWAY} ticks within the hour (range of the first market maker's per-second mid)",
           ["Setting", "Market", "Seed", "Mid range (ticks)", "Net mm $", "Net mm2 $", "Max |inv| mm", "Max |inv| mm2"], wild)
 
     order_rows = []
@@ -547,27 +537,92 @@ def main():
           ["Setting"] + [f"{c} {mk}" for mk in markets for c in ("MM-only fills", "Share of passive fills", "Markout 1 s, MM-only", "Markout 1 s, others",
                                                          "Spread - markout 60 s, MM-only", "Spread - markout 60 s, others")], pooled)
 
-    OUT.mkdir(parents=True, exist_ok=True)
-    with open(OUT / "results.csv", "w", newline="", encoding="utf-8") as f:
+    both = {m: (runs if m == mode else load(m, seeds)) for m in MODES}
+    if all(both.values()):
+        rows = []
+        for label, two_mm in (("one market maker", False), ("two market makers", True)):
+            keys = [k for k, _, a1, a2, _ in SETTINGS if a1 is not None and (a2 is not None) == two_mm]
+            row = [f"{label} ({len(keys) * len(seeds)} hours per market)"]
+            for m in MODES:
+                for mk in markets:
+                    v = [both[m][(mk, k, s)]["range"] for k in keys for s in seeds]
+                    n = sum(1 for x in v if x > RUNAWAY)
+                    row.append(f"{n} (largest {max(v):,})")
+                    csv_rows.append(["runaway_count", m, label, mk, f"hours_above_{RUNAWAY}", n, "", len(v), max(v), ""])
+            rows.append(row)
+        table(f"Hours with a mid range of more than {RUNAWAY} ticks, both skew modes (largest range in ticks)",
+              ["Market makers"] + [f"{m} {mk}" for m in MODES for mk in markets], rows)
+
+        comparisons = [
+            ("Each of two identical - alone", lambda R, mk: diff([x / 2 for x in total(mk, "two", "net", R)], av(mk, "one", "mm", "net", R))),
+            ("Total of two identical - one alone", lambda R, mk: diff(total(mk, "two", "net", R), av(mk, "one", "mm", "net", R))),
+            ("Two identical, first - second", lambda R, mk: diff(av(mk, "two", "mm", "net", R), av(mk, "two", "mm2", "net", R))),
+            ("Faster - slower, 0 vs 1 ms", lambda R, mk: diff(av(mk, "lat_0_1", "mm", "net", R), av(mk, "lat_0_1", "mm2", "net", R))),
+            ("Faster - slower, 0 vs 5 ms", lambda R, mk: diff(av(mk, "lat_0_5", "mm", "net", R), av(mk, "lat_0_5", "mm2", "net", R))),
+            ("Faster - slower, 1 vs 5 ms", lambda R, mk: diff(av(mk, "lat_1_5", "mm", "net", R), av(mk, "lat_1_5", "mm2", "net", R))),
+            ("Eager - patient tol 2, head to head", lambda R, mk: diff(av(mk, "eager_patient", "mm", "net", R), av(mk, "eager_patient", "mm2", "net", R))),
+            ("Eager - patient tol 2, alone", lambda R, mk: diff(av(mk, "one", "mm", "net", R), av(mk, "patient_alone", "mm", "net", R))),
+            ("Offset 0 - offset 1, head to head", lambda R, mk: diff(av(mk, "off0_off1", "mm", "net", R), av(mk, "off0_off1", "mm2", "net", R))),
+            ("Offset 0 - offset 1, alone", lambda R, mk: diff(av(mk, "one", "mm", "net", R), av(mk, "off1_alone", "mm", "net", R))),
+            ("f = 0.4: each of two identical - alone", lambda R, mk: diff([x / 2 for x in total(mk, "two_f", "net", R)], av(mk, "one_f", "mm", "net", R))),
+            ("f = 0.4: faster - slower, 0 vs 1 ms", lambda R, mk: diff(av(mk, "lat_0_1_f", "mm", "net", R), av(mk, "lat_0_1_f", "mm2", "net", R))),
+            ("f = 0.4: faster - slower, 0 vs 5 ms", lambda R, mk: diff(av(mk, "lat_0_5_f", "mm", "net", R), av(mk, "lat_0_5_f", "mm2", "net", R))),
+            ("f = 0.4: faster - slower, 1 vs 5 ms", lambda R, mk: diff(av(mk, "lat_1_5_f", "mm", "net", R), av(mk, "lat_1_5_f", "mm2", "net", R))),
+            ("Each of two identical, net", lambda R, mk: [x / 2 for x in total(mk, "two", "net", R)]),
+            ("One alone, net", lambda R, mk: av(mk, "one", "mm", "net", R)),
+        ]
+        rows = []
+        for label, get in comparisons:
+            row = [label]
+            for m in MODES:
+                for mk in markets:
+                    d = record("modes", m, label, mk, "net", get(both[m], mk))
+                    row.append(cell(d, 2, star=not label.endswith("net"), tails=True))
+            rows.append(row)
+        table("Competition findings in both skew modes: net profit and paired differences ($ per hour, all seeds; median, P5)",
+              ["Comparison"] + [f"{m} {mk}" for m in MODES for mk in markets], rows)
+
+        prof, act = [], []
+        for sk, key in SKEWS:
+            p_row, a_row = [f"skew {sk}"], [f"skew {sk}"]
+            for mk in markets:
+                for m in MODES:
+                    p_row.append(cell(record("skew_modes", m, sk, mk, "net", av(mk, key, "mm", "net", both[m])), 2, tails=True))
+                p_row.append(cell(record("skew_modes", "retreat-improve", sk, mk, "net",
+                                         diff(av(mk, key, "mm", "net", both["retreat"]), av(mk, key, "mm", "net", both["improve"]))), 2, star=True))
+            for metric in ("fills", "maxinv", "mk1", "mk60", "invpnl", "maxdd"):
+                for mk in markets:
+                    for m in MODES:
+                        a_row.append(cell(record("skew_modes", m, sk, mk, metric, av(mk, key, "mm", metric, both[m])), DEC[metric]))
+            prof.append(p_row)
+            act.append(a_row)
+        table("Inventory skew, one market maker, both skew modes: net profit ($ per hour; median, P5) and paired difference retreat - improve",
+              ["Skew"] + [f"{c} {mk}" for mk in markets for c in ("Improve", "Retreat", "Δ retreat - improve")], prof)
+        table("Inventory skew, one market maker, both skew modes: activity and risk (inventory profit and max drawdown in $)",
+              ["Skew"] + [f"{lbl} {m} {mk}" for lbl in ("Fills/h", "Max |inv|", "Markout 1 s", "Markout 60 s", "Inventory profit", "Max drawdown")
+                          for mk in markets for m in MODES], act)
+
+    out.mkdir(parents=True, exist_ok=True)
+    with open(out / "results.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["section", "setting", "who", "market", "metric", "mean", "se", "n", "median", "p5"])
         for r in csv_rows:
             w.writerow([("" if x is None else (f"{x:.6g}" if isinstance(x, float) else x)) for x in r])
     keys = [k for k, _, _ in AGENT_METRICS]
-    with open(OUT / "runs.csv", "w", newline="", encoding="utf-8") as f:
+    with open(out / "runs.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["market", "setting", "seed", "agent"] + keys + ["bg_tps", "total_tps", "sim_moves", "cross_trades"] + [k for k, _, _, _ in MARKET])
+        w.writerow(["market", "setting", "seed", "agent"] + keys + ["bg_tps", "total_tps", "sim_moves", "cross_trades", "range"] + [k for k, _, _, _ in MARKET])
         for r in results:
-            base = [r.get(k) for k in ("bg_tps", "total_tps", "sim_moves", "cross_trades")] + [r.get(k) for k, _, _, _ in MARKET]
+            base = [r.get(k) for k in ("bg_tps", "total_tps", "sim_moves", "cross_trades", "range")] + [r.get(k) for k, _, _, _ in MARKET]
             for tag, ag in r["agents"].items():
                 w.writerow([r["market"], r["setting"], r["seed"], tag] + ["" if ag.get(k) is None else ag.get(k) for k in keys] + ["" if x is None else x for x in base])
             if not r["agents"]:
                 w.writerow([r["market"], r["setting"], r["seed"], ""] + [""] * len(keys) + ["" if x is None else x for x in base])
-    (OUT / "tables.md").write_text("\n".join(md), encoding="utf-8")
+    (out / "tables.md").write_text("\n".join(md), encoding="utf-8")
     report = "\n".join(text)
-    (OUT / "report.txt").write_text(report, encoding="utf-8")
+    (out / "report.txt").write_text(report, encoding="utf-8")
     print(report)
-    print(f"Wrote {OUT / 'results.csv'}, {OUT / 'runs.csv'}, {OUT / 'tables.md'}, {OUT / 'report.txt'}")
+    print(f"Wrote {out / 'results.csv'}, {out / 'runs.csv'}, {out / 'tables.md'}, {out / 'report.txt'}")
     print(f"Total time {time.perf_counter() - t0:.1f} s")
 
 

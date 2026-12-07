@@ -100,6 +100,7 @@ struct MMConfig{
     long long offset=0;
     long long size=100;
     double skew=0;
+    bool retreat=false;
     long long limit=1000;
     bool patient=false;
     long long tol=0;
@@ -234,7 +235,7 @@ bool parse_double(const string &s,double &v){
     return !s.empty() and used==s.size() and isfinite(v);
 }
 void read_mm(int argc,char**argv,MMConfig cfg[2],Informed &inf,Diagnostic &dg){
-    const set<string>agent_keys={"offset","size","skew","limit","policy","tol","latency","rebate","take_fee"};
+    const set<string>agent_keys={"offset","size","skew","skew_mode","limit","policy","tol","latency","rebate","take_fee"};
     set<string>seen;
     for(int i=5;i<argc;i++){
         string arg=argv[i];
@@ -250,7 +251,7 @@ void read_mm(int argc,char**argv,MMConfig cfg[2],Informed &inf,Diagnostic &dg){
         bool second=full=="mm2" or full.compare(0,4,"mm2_")==0;
         string key=full=="mm2"?"mm":second?full.substr(4):full;
         if(second and full!="mm2" and !agent_keys.count(key)){
-            fail("unknown argument '"+full+"' (the second market maker takes mm2=0|1 and mm2_ followed by offset size skew limit policy tol latency rebate take_fee)");
+            fail("unknown argument '"+full+"' (the second market maker takes mm2=0|1 and mm2_ followed by offset size skew skew_mode limit policy tol latency rebate take_fee)");
         }
         MMConfig &c=cfg[second?1:0];
         long long n=0;
@@ -271,6 +272,10 @@ void read_mm(int argc,char**argv,MMConfig cfg[2],Informed &inf,Diagnostic &dg){
         else if(key=="skew"){
             ok=parse_double(value,x) and x>=0 and x<=1000000;
             c.skew=x;
+        }
+        else if(key=="skew_mode"){
+            ok=value=="improve" or value=="retreat";
+            c.retreat=value=="retreat";
         }
         else if(key=="limit"){
             ok=parse_ll(value,n) and n>=0 and n<=1000000000;
@@ -323,7 +328,7 @@ void read_mm(int argc,char**argv,MMConfig cfg[2],Informed &inf,Diagnostic &dg){
             dg.react_off=value=="off";
         }
         else{
-            fail("unknown argument '"+key+"' (known: mm offset size skew limit policy tol latency rebate take_fee, mm2 and the same with mm2_ for a second market maker, informed sigma move_mode same_price first_piece move_react)");
+            fail("unknown argument '"+key+"' (known: mm offset size skew skew_mode limit policy tol latency rebate take_fee, mm2 and the same with mm2_ for a second market maker, informed sigma move_mode same_price first_piece move_react)");
         }
         if(!ok){
             fail("bad value '"+value+"' for argument '"+full+"'");
@@ -803,7 +808,7 @@ Params read_params(const string &path){
 }
 int main(int argc,char**argv){
     if(argc<5){
-        cerr<<"usage: sim <params file> <seed> <seconds> <out prefix> [mm=1 offset=0 size=100 skew=0 limit=1000 policy=eager|patient tol=0 latency=0 rebate=0 take_fee=0] [mm2=1 mm2_offset=0 ... mm2_take_fee=0: a second market maker, same options] [informed=0 sigma=<ticks per sqrt s>] [diagnostics: move_mode=modify|split same_price=lose|keep first_piece=queue|v6 move_react=on|off]\n";
+        cerr<<"usage: sim <params file> <seed> <seconds> <out prefix> [mm=1 offset=0 size=100 skew=0 skew_mode=improve|retreat limit=1000 policy=eager|patient tol=0 latency=0 rebate=0 take_fee=0] [mm2=1 mm2_offset=0 ... mm2_take_fee=0: a second market maker, same options] [informed=0 sigma=<ticks per sqrt s>] [diagnostics: move_mode=modify|split same_price=lose|keep first_piece=queue|v6 move_react=on|off]\n";
         return 1;
     }
     Params p=read_params(argv[1]);
@@ -1347,8 +1352,10 @@ int main(int argc,char**argv){
         int qa=0;
         if(b!=OrderBook::none and a!=OrderBook::none){
             long long shift=llround(m.cfg.skew*(double)m.inv/(double)m.cfg.size);
-            tb=min(b-m.cfg.offset-shift,a-1);
-            ta=max(a+m.cfg.offset-shift,b+1);
+            long long bid_shift=m.cfg.retreat?max(shift,0LL):shift;
+            long long ask_shift=m.cfg.retreat?min(shift,0LL):shift;
+            tb=min(b-m.cfg.offset-bid_shift,a-1);
+            ta=max(a+m.cfg.offset-ask_shift,b+1);
             qb=(int)min(m.cfg.size,m.cfg.limit-m.inv);
             qa=(int)min(m.cfg.size,m.cfg.limit+m.inv);
             if(tb<1 or qb<=0){
@@ -1890,7 +1897,7 @@ int main(int argc,char**argv){
         }
         long long final_mid2=max(0LL,ref_mid2(m));
         long long total2=2*m.cash+m.inv*final_mid2;
-        cerr<<tag<<": policy "<<(mm.patient?"patient":"eager")<<", offset "<<mm.offset<<", size "<<mm.size<<", skew "<<defaultfloat<<setprecision(10)<<mm.skew<<", limit "<<mm.limit<<", tol "<<mm.tol<<", latency "<<mm.latency<<" ms\n";
+        cerr<<tag<<": policy "<<(mm.patient?"patient":"eager")<<", offset "<<mm.offset<<", size "<<mm.size<<", skew "<<defaultfloat<<setprecision(10)<<mm.skew<<(mm.retreat?" (skew_mode retreat)":"")<<", limit "<<mm.limit<<", tol "<<mm.tol<<", latency "<<mm.latency<<" ms\n";
         cerr<<tag<<": "<<m.placed<<" orders placed, "<<m.cancels<<" cancels, "<<m.modifies<<" quantity reductions, "<<quotes_of(m)<<" resting at end\n";
         cerr<<tag<<": "<<m.fills.size()<<" fills ("<<fixed<<setprecision(1)<<m.fills.size()*3600.0/seconds<<" per hour, "<<m.taker_fills<<" as taker), buy volume "<<m.bought<<", sell volume "<<m.sold<<"\n";
         if(agents==2){

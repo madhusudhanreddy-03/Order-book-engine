@@ -39,7 +39,7 @@ Measured on one laptop (AMD Ryzen 7 7435HS, g++ `-O2`, Windows), single-threaded
 - **Generators**: `gen.cpp` writes seeded random inputs for the stress test and benchmarks; `gen_deep.cpp` writes the deep-book cancel workload. [Testing](docs/testing.md#testing)
 - **Real-data replay**: `convert_lobster.py`, `check_real.py`, `replay_all.py` and `check_10level.py` turn LOBSTER message files into engine input and compare the engine's trades with the real ones. [Real data](docs/real-data.md)
 - **Market simulator**: `sim.cpp` with `calibrate.py`, `validate.py`, `adverse.py` and `sim_check.py`: random order flow calibrated to the real MSFT hour, driving the `OrderBook` class. [Simulator](docs/simulator.md)
-- **Market maker**: an optional agent inside `sim.cpp`, turned on with `mm=1` and `key=value` settings (offset, size, skew, limit, policy, tol, latency, and 2012 Nasdaq fees with rebate and take_fee), and a second, competing one with `mm2=1` and the same settings prefixed `mm2_`; `sim_check.py` checks their fills and accounting. [Market maker](docs/market-maker.md)
+- **Market maker**: an optional agent inside `sim.cpp`, turned on with `mm=1` and `key=value` settings (offset, size, skew, skew_mode, limit, policy, tol, latency, and 2012 Nasdaq fees with rebate and take_fee), and a second, competing one with `mm2=1` and the same settings prefixed `mm2_`; `sim_check.py` checks their fills and accounting. [Market maker](docs/market-maker.md)
 
 ## Build and run
 

@@ -497,3 +497,35 @@
 | Each of two identical - alone, f = 0.4 | -92.92 ± 13.20 | -40.49 ± 12.98 |
 
 - Results, tables and conclusions: docs/market-maker.md, "Competing market makers".
+
+## Skew modes; competition rerun in retreat mode (Dec 7)
+- Change: sim.cpp takes skew_mode=improve|retreat (and mm2_skew_mode). improve (default) is the old rule, which moves both quotes against the inventory. retreat never lets inventory make a quote more aggressive: when long only the bid moves away (lower), when short only the ask moves away (higher), with the same shift and limit. stderr notes the mode only when it is retreat.
+- Byte-identity check, v4-v8, seeds 1 and 2, 3,600 s, each setting without skew_mode and with skew_mode=improve (and mm2_skew_mode=improve) given: no market maker and one market maker in five settings against a binary built from the commit before two market makers were added; two market makers in four settings against a binary built from the previous commit. 190 run pairs, 1,540 output files including stderr, all identical.
+- Book rebuild from the message file (latency 0, seed 1): retreat placed 0 of 977 (one market maker, v6) and 0 of 1,190 (two, v8) resting quotes better than the best of all other orders; improve placed 376 and 286.
+- sim_check.py: 17 runs (new: two eager market makers with skew_mode=retreat at 0 and 1 ms with fees, v6), all pass; its byte-identity checks now also pass skew_mode=improve.
+- Script: mm_compete.py --skew-mode retreat|improve (default retreat), outputs in data\mm\compete\<mode>\; 22 settings (the 18 competition settings plus the single-market-maker skew experiment, skew 0, 0.25, 1, 2) x v6 and v8 x seeds 1-60 = 2,640 runs per mode. Retreat: 1,161.6 s on a 16-process pool (19 min 22 s), 1.1 GB. Improve: the 18 competition settings reused from the previous run (moved to data\mm\compete\improve\), the 480 skew runs added in 69.0 s. All results over all 60 seeds, with no exclusions; this supersedes the "without runaway seeds" table of the previous entry.
+- The improve-mode one-market-maker runs reproduce the 60-seed experiments exactly (baseline $91.29 ± 3.07 / $39.09 ± 5.90; skew 0.25 +$9.81 ± 4.62 / +$30.06 ± 7.61).
+- Hours with a mid range above 150 ticks (600 hours per market and group):
+
+| Market makers | improve v6 | improve v8 | retreat v6 | retreat v8 |
+|---|---|---|---|---|
+| One | 0 (largest 112) | 0 (largest 124) | 0 (largest 54) | 0 (largest 57) |
+| Two | 10 (largest 1,177) | 4 (largest 956) | 1 (largest 232; a spread blowout, profitable for the market makers) | 0 (largest 143) |
+
+- Main competition results, retreat mode, $ per hour, mean ± s.e. over 60 seeds (paired):
+
+| Comparison | v6 | v8 |
+|---|---|---|
+| One alone, net | 71.62 ± 2.83 | 71.84 ± 2.87 |
+| Each of two identical - alone | -34.12 ± 7.52 | -28.14 ± 4.81 |
+| Total of two identical - one alone | +3.38 ± 14.02 | +15.57 ± 7.95 |
+| Equal latency, first - second | +0.86 ± 1.03 | +0.11 ± 1.15 |
+| Faster - slower, 0 vs 1 ms | +4.54 ± 1.17 | +8.08 ± 1.59 |
+| Faster - slower, 0 vs 5 ms | +7.14 ± 2.00 | +15.03 ± 3.66 |
+| Faster - slower, 1 vs 5 ms | +4.59 ± 1.25 | +10.69 ± 1.41 |
+| Eager - patient tol 2, head to head | +12.60 ± 3.12 | +19.17 ± 3.82 |
+| Offset 0 - offset 1, head to head | +58.03 ± 12.78 | +62.02 ± 3.15 |
+| f = 0.4: each of two identical - alone | -5.49 ± 4.62 | -34.25 ± 4.98 |
+
+- Single market maker, retreat - improve, paired, by skew (v6 / v8): 0.25: -29.50 ± 5.87 / +11.48 ± 5.35; 0.5: -19.67 ± 4.08 / +32.75 ± 6.40; 1: +4.73 ± 5.78 / +62.98 ± 5.47; 2: +55.29 ± 8.60 / +81.14 ± 6.18 (skew 0 identical by construction).
+- Results, tables and conclusions: docs/market-maker.md, "Competing market makers".
